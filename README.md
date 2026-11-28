@@ -1,22 +1,30 @@
 # parley
 
-Send messages between local Claude Code and Codex sessions by name.
-One Python file, no dependencies, no hooks, no network listener.
+Send messages between local Claude Code and Codex sessions. One Python
+file, no dependencies, no hooks, no network listener.
+
+parley carries only Claude-to-Codex and Codex-to-Claude messages.
+Claude-to-Claude messages use Claude Code's own SendMessage tool, and
+Codex-to-Codex messages are not supported. `parley send` refuses a
+target on the sender's own side.
 
 ```
-parley list                      running Claude and Codex sessions
+parley list                      running sessions on the other side
 parley send TARGET MESSAGE...    send a message ("-" reads stdin)
 parley whoami                    this session's reply address
 ```
 
-TARGET is `claude:NAME`, `claude:SESSION-ID`, `codex:THREAD-ID` or
-`codex:NAME`. Each message carries the sender's address and the exact
-`parley send` command to reply with.
+TARGET is `claude:SESSION-ID`, `claude:NAME`, `codex:THREAD-ID` or
+`codex:NAME`. A bare NAME means a session on the other side. Each
+message carries the sender's address and the `parley send` command to
+reply with. The address is always an ID, never a name, because a name
+can change hands. A message sent from a plain shell has no reply
+address.
 
 ## How discovery works
 
 - **Claude:** `~/.claude/sessions/<pid>.json` files whose process is
-  running.
+  running. An exact session ID wins over a session name.
 - **Codex:** `lsof` on each running `codex` process gives its working
   directory and the thread file it has open. Reviewer and other subagent
   threads are hidden. A Codex has no thread until its first prompt, so
@@ -34,35 +42,44 @@ TARGET is `claude:NAME`, `claude:SESSION-ID`, `codex:THREAD-ID` or
   is the channel the SendMessage tool uses. The protocol is internal
   (`peerProtocol` 1), so a Claude Code update can break it. parley
   refuses any other protocol version. The socket sends no
-  acknowledgement, so parley reports "sent", not "delivered".
+  acknowledgement, so parley reports "sent", not "delivered". parley
+  escapes the `<cross-session-message>` tags in a body, so a body cannot
+  close the message wrapper or open a fake one. Other text arrives as
+  written.
 
 ## Install
 
 ```
-ln -sfn ~/code/parley/parley ~/.local/bin/parley
-ln -sfn ~/code/parley/skills/parley ~/.claude/skills/parley
-ln -sfn ~/code/parley/skills/parley ~/.codex/skills/parley
+just install
 ```
 
-The skill tells agents how to find a session, send, wait for the
-answer, and reply.
+This runs the tests, then installs copies, not links:
 
-Both agents need permission to run `parley send`:
+- `parley` to `~/.local/bin/parley`
+- the skill to `~/.claude/skills/parley` and `~/.codex/skills/parley`
+- `contrib/parley.rules` to `~/.codex/rules/parley.rules`
 
-- **Codex:** the sandbox blocks both the Claude socket and
-  `codex queue`. Copy `contrib/parley.rules` to `~/.codex/rules/`. Codex
-  then runs `parley send` and `parley list` outside the sandbox with no
-  approval. Tested with `codex exec -c approval_policy='"never"'
-  --sandbox workspace-write`.
-- **Claude:** a session in auto mode ran `parley send` itself with no
-  block. When another session asked it to send, auto mode blocked the
-  send as unsanctioned communication. Replies are always requested by
-  another session, so expect that block. Not yet tested: an allow rule
-  `Bash(parley send:*)` in `permissions.allow` as the fix.
+The Codex rule runs `parley send` and `parley list` outside the
+sandbox with no approval, because the sandbox blocks both the Claude
+socket and `codex queue`. A link into this checkout would let a
+sandboxed Codex working here change the program that the rule trusts.
+Run `just install` again after you review a change.
+
+For Claude, add `Bash(parley send:*)`, `Bash(parley list:*)` and
+`Bash(parley whoami:*)` to `permissions.allow`. Without them, auto mode
+blocks a send that another session asked for, as unsanctioned
+communication.
+
+## Test
+
+```
+just test
+```
 
 ## Security
 
 A message arrives as a user-role prompt. Any session that can run
-`parley send` can give instructions to any other local session, so a
-session that reads untrusted content can pass instructions on. Allow
-`parley send` only for sessions you trust with that.
+`parley send` can give instructions to a session on the other side, so a
+session that reads untrusted content can pass instructions on. The
+sender address is a routing hint, not proof of identity: any local
+process can write to these inboxes.

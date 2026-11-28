@@ -1,6 +1,9 @@
 #!/usr/bin/env python3
 """parley: send messages between local Claude Code and Codex sessions.
 
+parley carries only Claude-to-Codex and Codex-to-Claude messages.
+Claude-to-Claude messages use Claude Code's own SendMessage tool.
+
 To Codex: `codex queue`, the official command. A running TUI gets the
 message at once, or after its current turn.
 To Claude: the session's cross-session inbox socket, the one SendMessage
@@ -20,17 +23,17 @@ from pathlib import Path
 
 CLAUDE_DIR = Path(os.environ.get('CLAUDE_CONFIG_DIR') or Path.home() / '.claude')
 CODEX_DIR = Path(os.environ.get('CODEX_HOME') or Path.home() / '.codex')
+WRAPPER_TAG = re.compile(r'</?\s*cross-session-message', re.IGNORECASE)
 UUID = re.compile(r'[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}')
 
 USAGE = """usage:
-  parley list                      show Claude sessions and recent Codex threads
+  parley list                      show running sessions on the other side
   parley send TARGET MESSAGE...    send a message (MESSAGE "-" reads stdin)
   parley whoami                    show this session's reply address
 
-TARGET is claude:NAME, claude:SESSION-ID, codex:THREAD-ID or codex:NAME.
-A bare NAME means a running Claude session if one has that name,
-else a Codex thread.
-options for send: --from LABEL   override the sender address"""
+TARGET is claude:SESSION-ID, claude:NAME, codex:THREAD-ID or codex:NAME.
+A bare NAME means a session on the other side: a Codex thread from Claude,
+a Claude session from Codex. parley carries only Claude-Codex messages."""
 
 
 def alive(pid):
@@ -137,8 +140,8 @@ def find_codex(key):
 
 def find_claude(key):
     sessions = claude_sessions()
-    for match in (lambda m: m.get('name') == key,
-                  lambda m: m.get('sessionId') == key or str(m.get('pid')) == key,
+    for match in (lambda m: m.get('sessionId') == key or str(m.get('pid')) == key,
+                  lambda m: m.get('name') == key,
                   lambda m: len(key) >= 8 and (m.get('sessionId') or '').startswith(key)):
         found = [m for m in sessions if match(m)]
         if len(found) > 1:
@@ -148,31 +151,39 @@ def find_claude(key):
     return None
 
 
-def me(override=None):
-    """This session's reply address. Codex comes first: a Codex started from a Claude shell inherits CLAUDE_*."""
-    if override:
-        return override
+def me():
+    """This session's reply address, claude:SESSION-ID or codex:THREAD-ID, or None for a plain shell.
+
+    Only IDs go in an address, never names: a name can change hands, and the receiver runs the
+    reply command. Codex comes first: a Codex started from a Claude shell inherits CLAUDE_*."""
     thread = os.environ.get('CODEX_THREAD_ID')
-    if thread:
-        return 'codex:' + thread
-    pid = os.environ.get('CLAUDE_PID')
-    if pid:
-        try:
-            meta = json.loads((CLAUDE_DIR / 'sessions' / (pid + '.json')).read_text())
-        except (OSError, ValueError):
-            meta = {}
-        name = meta.get('name')
-        if name and sum(m.get('name') == name for m in claude_sessions()) == 1:
-            return 'claude:' + name
-        return 'claude:' + (meta.get('sessionId') or os.environ.get('CLAUDE_CODE_SESSION_ID') or pid)
-    return 'shell:' + os.environ.get('USER', 'unknown')
+    if thread is not None:
+        return 'codex:' + thread if UUID.fullmatch(thread) else None
+    session = os.environ.get('CLAUDE_CODE_SESSION_ID')
+    if session is not None:
+        return 'claude:' + session if UUID.fullmatch(session) else None
+    return None
+
+
+def side(address):
+    return address.partition(':')[0] if address else None
+
+
+def label(address):
+    """The address, with the Claude session's name for people to read."""
+    if side(address) == 'claude':
+        meta = find_claude(address.partition(':')[2])
+        name = re.sub(r'[^\w.@-]', '', (meta or {}).get('name') or '')[:40]
+        if name:
+            return '%s (%s)' % (address, name)
+    return address
 
 
 def envelope(sender, body):
-    text = '[parley message from %s]\n%s' % (sender, body)
-    if not sender.startswith('shell:'):
-        text += '\n[To reply, run: parley send %s "<your reply>"]' % sender
-    return text
+    if not sender:
+        return '[parley message from a shell, with no reply address]\n%s' % body
+    return ('[parley message from %s]\n%s\n[To reply, run: parley send %s "<your reply>"]'
+            % (label(sender), body, sender))
 
 
 def send_claude(meta, sender, body):
@@ -189,11 +200,14 @@ def send_claude(meta, sender, body):
             break
     if not token:
         raise SystemExit('parley: no inbox token for Claude session %s' % meta['pid'])
-    label = escape(sender, quote=True)
+    origin = escape(sender or 'shell', quote=True)
+    # A body that holds the wrapper's own tags must not close it or open a fake one. Only those tags are
+    # escaped: Claude Code shows the text as is, so escaping every < and & would garble code.
+    text = WRAPPER_TAG.sub(lambda m: '&lt;' + m.group(0)[1:], envelope(sender, body))
     content = ('<cross-session-message from="parley:%s" from-name="%s" from-mode="default">\n%s\n'
-               '</cross-session-message>' % (label, label, envelope(sender, body)))
+               '</cross-session-message>' % (origin, origin, text))
     message = {'msgV': 1, 'msg_id': str(uuid.uuid4()), 'type': 'user', 'priority': 'next',
-               'message': {'role': 'user', 'content': content}, 'from': 'parley:' + sender}
+               'message': {'role': 'user', 'content': content}, 'from': 'parley:' + (sender or 'shell')}
     with socket.socket(socket.AF_UNIX) as sock:
         sock.settimeout(3)
         sock.connect(meta['messagingSocketPath'])
@@ -213,11 +227,6 @@ def send_codex(thread, sender, body):
 
 
 def send(args):
-    sender = None
-    if args[:1] == ['--from']:
-        if len(args) < 2:
-            raise SystemExit(USAGE)
-        sender, args = args[1], args[2:]
     if len(args) < 2:
         raise SystemExit(USAGE)
     target, body = args[0], ' '.join(args[1:])
@@ -225,33 +234,52 @@ def send(args):
         body = sys.stdin.read()
     if not body.strip():
         raise SystemExit('parley: empty message')
-    sender = me(sender)
+    sender = me()
     kind, colon, key = target.partition(':')
     if not colon:
-        kind, key = ('claude' if find_claude(target) else 'codex'), target
+        mine = side(sender)
+        if mine == 'claude':
+            kind = 'codex'
+        elif mine == 'codex':
+            kind = 'claude'
+        else:
+            kind = 'claude' if find_claude(target) else 'codex'
+        key = target
     elif not key:
         raise SystemExit('parley: target %r names no session; see parley list' % target)
+    if kind not in ('claude', 'codex'):
+        raise SystemExit('parley: target must start with claude: or codex:')
+    if kind == side(sender) == 'claude':
+        raise SystemExit("parley: Claude-to-Claude messages use Claude Code's SendMessage tool; "
+                         'parley carries only Claude-Codex messages')
+    if kind == side(sender) == 'codex':
+        raise SystemExit('parley: Codex-to-Codex messages are not supported; '
+                         'parley carries only Claude-Codex messages')
     if kind == 'claude':
         meta = find_claude(key)
         if not meta:
             raise SystemExit('parley: no running Claude session named %r; see parley list' % key)
         send_claude(meta, sender, body)
-    elif kind == 'codex':
+    else:
         thread = find_codex(key)
         send_codex(thread, sender, body)
         if not any(r['thread'] == thread for r in running_codex()):
             print('note: no running Codex has this thread open; it gets the message when resumed')
-    else:
-        raise SystemExit('parley: target must start with claude: or codex:')
 
 
 def show():
     home = str(Path.home())
     tilde = lambda path: (path or '?').replace(home, '~', 1)
-    print('Claude sessions (running):')
-    for m in claude_sessions():
-        print('  claude:%-28s %-8s %s  [%s]' % (m.get('name') or m.get('sessionId'), m.get('status') or '?',
-                                             tilde(m.get('cwd')), (m.get('sessionId') or '')[:8]))
+    mine = side(me())
+    if mine == 'claude':
+        print('(Codex only: Claude-to-Claude messages use SendMessage.)')
+    if mine != 'claude':
+        print('Claude sessions (running):')
+    for m in claude_sessions() if mine != 'claude' else []:
+        print('  claude:%s  %-6s %s  %s' % (m.get('sessionId'), m.get('status') or '?',
+                                         tilde(m.get('cwd')), m.get('name') or ''))
+    if mine == 'codex':
+        return
     print('Codex sessions (running):')
     for r in running_codex():
         if r['thread']:
@@ -268,7 +296,7 @@ def main(argv):
     elif command == 'send':
         send(args)
     elif command == 'whoami':
-        print(me())
+        print(me() or 'none: a plain shell has no reply address')
     else:
         raise SystemExit(USAGE)
 
