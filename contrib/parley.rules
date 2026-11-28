@@ -1,0 +1,2 @@
+# parley: let Codex send messages to other agent sessions without an approval.
+prefix_rule(pattern=["parley", ["send", "list"]], decision="allow")

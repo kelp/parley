@@ -1,0 +1,224 @@
+#!/usr/bin/env python3
+"""parley: send messages between local Claude Code and Codex sessions.
+
+To Codex: `codex queue`, the official command. A running TUI gets the
+message at once, or after its current turn.
+To Claude: the session's cross-session inbox socket, the one SendMessage
+uses. This protocol is internal to Claude Code (peerProtocol 1), so a
+Claude Code update can break it.
+"""
+import calendar
+import glob
+import json
+import os
+import socket
+import subprocess
+import sys
+import time
+import uuid
+from html import escape
+from pathlib import Path
+
+CLAUDE_DIR = Path(os.environ.get('CLAUDE_CONFIG_DIR') or Path.home() / '.claude')
+CODEX_DIR = Path(os.environ.get('CODEX_HOME') or Path.home() / '.codex')
+RECENT = 24 * 3600
+
+USAGE = """usage:
+  parley list                      show Claude sessions and recent Codex threads
+  parley send TARGET MESSAGE...    send a message (MESSAGE "-" reads stdin)
+  parley whoami                    show this session's reply address
+
+TARGET is claude:NAME, claude:SESSION-ID, codex:THREAD-ID or codex:NAME.
+A bare NAME means a running Claude session if one has that name,
+else a Codex thread.
+options for send: --from LABEL   override the sender address"""
+
+
+def alive(pid):
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    return True
+
+
+def claude_sessions():
+    rows = []
+    for file in glob.glob(str(CLAUDE_DIR / 'sessions' / '*.json')):
+        try:
+            meta = json.loads(Path(file).read_text())
+        except (OSError, ValueError):
+            continue
+        if isinstance(meta.get('pid'), int) and alive(meta['pid']):
+            rows.append(meta)
+    return sorted(rows, key=lambda m: m.get('updatedAt') or 0, reverse=True)
+
+
+def codex_threads():
+    """Threads from session_index.jsonl, newest first. The index lists every thread, running or not."""
+    threads = {}
+    try:
+        lines = (CODEX_DIR / 'session_index.jsonl').read_text().splitlines()
+    except OSError:
+        return []
+    for line in lines:
+        try:
+            row = json.loads(line)
+        except ValueError:
+            continue
+        if row.get('id'):
+            threads[row['id']] = row
+    return sorted(threads.values(), key=lambda r: r.get('updated_at') or '', reverse=True)
+
+
+def find_claude(key):
+    sessions = claude_sessions()
+    for match in (lambda m: m.get('name') == key,
+                  lambda m: m.get('sessionId') == key or str(m.get('pid')) == key,
+                  lambda m: len(key) >= 8 and (m.get('sessionId') or '').startswith(key)):
+        found = [m for m in sessions if match(m)]
+        if len(found) > 1:
+            raise SystemExit('parley: %d Claude sessions match %r; use the session id' % (len(found), key))
+        if found:
+            return found[0]
+    return None
+
+
+def codex_name(thread):
+    return next((r.get('thread_name') for r in codex_threads() if r['id'] == thread), None)
+
+
+def me(override=None):
+    """This session's reply address. Codex comes first: a Codex started from a Claude shell inherits CLAUDE_*."""
+    if override:
+        return override
+    thread = os.environ.get('CODEX_THREAD_ID')
+    if thread:
+        return 'codex:' + thread
+    pid = os.environ.get('CLAUDE_PID')
+    if pid:
+        try:
+            meta = json.loads((CLAUDE_DIR / 'sessions' / (pid + '.json')).read_text())
+        except (OSError, ValueError):
+            meta = {}
+        name = meta.get('name')
+        if name and sum(m.get('name') == name for m in claude_sessions()) == 1:
+            return 'claude:' + name
+        return 'claude:' + (meta.get('sessionId') or os.environ.get('CLAUDE_CODE_SESSION_ID') or pid)
+    return 'shell:' + os.environ.get('USER', 'unknown')
+
+
+def envelope(sender, body):
+    text = '[parley message from %s]\n%s' % (sender, body)
+    if not sender.startswith('shell:'):
+        text += '\n[To reply, run: parley send %s "<your reply>"]' % sender
+    return text
+
+
+def send_claude(meta, sender, body):
+    if meta.get('peerProtocol') != 1 or not meta.get('messagingSocketPath'):
+        raise SystemExit('parley: Claude session %s uses inbox protocol %r; parley knows only 1'
+                         % (meta.get('name') or meta.get('sessionId'), meta.get('peerProtocol')))
+    token = None
+    for key in glob.glob(str(CLAUDE_DIR / 'sessions' / ('%d.*.key' % meta['pid']))):
+        try:
+            token = json.loads(Path(key).read_text()).get('peerToken')
+        except (OSError, ValueError):
+            continue
+        if token:
+            break
+    if not token:
+        raise SystemExit('parley: no inbox token for Claude session %s' % meta['pid'])
+    label = escape(sender, quote=True)
+    content = ('<cross-session-message from="parley:%s" from-name="%s" from-mode="default">\n%s\n'
+               '</cross-session-message>' % (label, label, envelope(sender, body)))
+    message = {'msgV': 1, 'msg_id': str(uuid.uuid4()), 'type': 'user', 'priority': 'next',
+               'message': {'role': 'user', 'content': content}, 'from': 'parley:' + sender}
+    with socket.socket(socket.AF_UNIX) as sock:
+        sock.settimeout(3)
+        sock.connect(meta['messagingSocketPath'])
+        sock.sendall(json.dumps({'type': 'auth', 'token': token}).encode() + b'\n'
+                     + json.dumps(message, ensure_ascii=False).encode() + b'\n')
+        sock.shutdown(socket.SHUT_WR)
+    # The socket sends no acknowledgement, so "sent" is all parley can say.
+    print('sent to claude:%s' % (meta.get('name') or meta.get('sessionId')))
+
+
+def send_codex(thread, sender, body):
+    result = subprocess.run(['codex', 'queue', '--thread', thread, '--message', envelope(sender, body)],
+                            capture_output=True, text=True)
+    if result.returncode:
+        raise SystemExit('parley: codex queue failed: ' + (result.stderr.strip() or result.stdout.strip()))
+    print('queued for codex:%s' % thread)
+
+
+def send(args):
+    sender = None
+    if args[:1] == ['--from']:
+        if len(args) < 2:
+            raise SystemExit(USAGE)
+        sender, args = args[1], args[2:]
+    if len(args) < 2:
+        raise SystemExit(USAGE)
+    target, body = args[0], ' '.join(args[1:])
+    if body == '-':
+        body = sys.stdin.read()
+    if not body.strip():
+        raise SystemExit('parley: empty message')
+    sender = me(sender)
+    kind, _, key = target.partition(':')
+    if not key:
+        kind, key = ('claude' if find_claude(target) else 'codex'), target
+    if kind == 'claude':
+        meta = find_claude(key)
+        if not meta:
+            raise SystemExit('parley: no running Claude session named %r; see parley list' % key)
+        send_claude(meta, sender, body)
+    elif kind == 'codex':
+        send_codex(key, sender, body)
+    else:
+        raise SystemExit('parley: target must start with claude: or codex:')
+
+
+def ago(seconds):
+    for unit, size in (('d', 86400), ('h', 3600), ('m', 60)):
+        if seconds >= size:
+            return '%d%s' % (seconds // size, unit)
+    return '%ds' % seconds
+
+
+def show():
+    home = str(Path.home())
+    print('Claude sessions (running):')
+    for m in claude_sessions():
+        cwd = (m.get('cwd') or '').replace(home, '~', 1)
+        print('  claude:%-28s %-8s %s  [%s]' % (m.get('name') or m.get('sessionId'), m.get('status') or '?',
+                                             cwd, (m.get('sessionId') or '')[:8]))
+    print('Codex threads (updated in the last 24h; may not be running):')
+    now = time.time()
+    for r in codex_threads():
+        try:
+            stamp = calendar.timegm(time.strptime(r['updated_at'][:19], '%Y-%m-%dT%H:%M:%S'))
+        except (KeyError, ValueError):
+            continue
+        if now - stamp > RECENT:
+            break
+        print('  codex:%s  %-5s %s' % (r['id'], ago(int(now - stamp)), (r.get('thread_name') or '')[:60]))
+
+
+def main(argv):
+    command, args = (argv[0], argv[1:]) if argv else ('', [])
+    if command == 'list':
+        show()
+    elif command == 'send':
+        send(args)
+    elif command == 'whoami':
+        print(me())
+    else:
+        raise SystemExit(USAGE)
+
+
+if __name__ == '__main__':
+    main(sys.argv[1:])
