@@ -74,9 +74,10 @@ agent can write:
 - the installed files are copies, not links into this checkout
 - the interpreter is `/usr/bin/python3`, not `python3` from `PATH`
 - `pgrep` and `lsof` run by absolute path
-- `codex` comes from its install location, or from a `PATH` entry
-  outside the working directory and the temp directories. direnv's
-  `PATH_add node_modules/.bin` is an example of an entry it skips.
+- `codex` comes only from `~/.local/bin/codex`,
+  `/opt/homebrew/bin/codex` or `/usr/local/bin/codex`, never from
+  `PATH`. A `PATH` entry can be one that a sandboxed agent writes, such
+  as direnv's `PATH_add node_modules/.bin`.
 
 This holds only when the Codex workspace does not contain
 `~/.local/bin`. A Codex started in `~` can change the installed copy.
