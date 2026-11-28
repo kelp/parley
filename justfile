@@ -4,8 +4,10 @@ test:
 
 # Install copies, not links: the Codex rule runs parley outside the
 # sandbox, so a sandboxed agent must not be able to change what runs.
+# Each line stops the install if it fails.
 install: test
+    mkdir -p ~/.local/bin ~/.codex/rules ~/.claude/skills/parley ~/.codex/skills/parley
     install -m 755 parley ~/.local/bin/parley
-    for dir in ~/.claude/skills ~/.codex/skills; do rm -rf "$dir/parley"; mkdir -p "$dir/parley"; install -m 644 skills/parley/SKILL.md "$dir/parley/SKILL.md"; done
-    mkdir -p ~/.codex/rules
-    install -m 644 contrib/parley.rules ~/.codex/rules/parley.rules
+    sed 's|@PARLEY@|parley|g' skills/parley/SKILL.md > ~/.claude/skills/parley/SKILL.md
+    sed "s|@PARLEY@|$HOME/.local/bin/parley|g" skills/parley/SKILL.md > ~/.codex/skills/parley/SKILL.md
+    sed "s|@PARLEY@|$HOME/.local/bin/parley|g" contrib/parley.rules > ~/.codex/rules/parley.rules

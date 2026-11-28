@@ -1,2 +1,4 @@
-# parley: let Codex send messages to other agent sessions without an approval.
-prefix_rule(pattern=["parley", ["send", "list"]], decision="allow")
+# parley: let Codex send messages to Claude sessions without an approval.
+# just install puts the installed path in place of @PARLEY@: Codex matches the
+# program path exactly, so a parley earlier on PATH does not match.
+prefix_rule(pattern=["@PARLEY@", ["send", "list"]], decision="allow")

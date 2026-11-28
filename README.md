@@ -61,8 +61,25 @@ This runs the tests, then installs copies, not links:
 
 The Codex rule runs `parley send` and `parley list` outside the
 sandbox with no approval, because the sandbox blocks both the Claude
-socket and `codex queue`. A link into this checkout would let a
-sandboxed Codex working here change the program that the rule trusts.
+socket and `codex queue`. Codex matches a rule on the exact program
+path, so the installed rule names `~/.local/bin/parley` by its full
+path, and the Codex copy of the skill tells Codex to run it that way. A
+bare `parley` stays in the sandbox and fails with a message that names
+the right path. The rule does not match a heredoc or a pipe, so
+messages go in single quotes.
+
+Nothing that runs outside the sandbox comes from a place a sandboxed
+agent can write:
+
+- the installed files are copies, not links into this checkout
+- the interpreter is `/usr/bin/python3`, not `python3` from `PATH`
+- `pgrep` and `lsof` run by absolute path
+- `codex` comes from its install location, or from a `PATH` entry
+  outside the working directory and the temp directories. direnv's
+  `PATH_add node_modules/.bin` is an example of an entry it skips.
+
+This holds only when the Codex workspace does not contain
+`~/.local/bin`. A Codex started in `~` can change the installed copy.
 Run `just install` again after you review a change.
 
 For Claude, add `Bash(parley send:*)`, `Bash(parley list:*)` and

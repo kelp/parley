@@ -1,4 +1,4 @@
-#!/usr/bin/env python3
+#!/usr/bin/python3
 """parley: send messages between local Claude Code and Codex sessions.
 
 parley carries only Claude-to-Codex and Codex-to-Claude messages.
@@ -14,6 +14,7 @@ import glob
 import json
 import os
 import re
+import shutil
 import socket
 import subprocess
 import sys
@@ -24,6 +25,12 @@ from pathlib import Path
 CLAUDE_DIR = Path(os.environ.get('CLAUDE_CONFIG_DIR') or Path.home() / '.claude')
 CODEX_DIR = Path(os.environ.get('CODEX_HOME') or Path.home() / '.codex')
 WRAPPER_TAG = re.compile(r'</?\s*cross-session-message', re.IGNORECASE)
+# Places where the Codex installer puts codex, outside any agent's workspace.
+# The installed copy, which the Codex rule names. Codex matches the rule on the exact program path.
+INSTALLED = str(Path.home() / '.local/bin/parley')
+SANDBOXED = ('parley: the sandbox blocked this send. In Codex, run parley as %s: the permission rule '
+             'matches that exact path.' % INSTALLED)
+CODEX_HOMES = [str(Path.home() / '.local/bin/codex'), '/opt/homebrew/bin/codex', '/usr/local/bin/codex']
 UUID = re.compile(r'[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}')
 
 USAGE = """usage:
@@ -84,10 +91,12 @@ def running_codex():
 
     A process with no thread yet (a TUI before its first prompt) gets one row with thread None.
     Reviewer and other subagent threads are left out: they are not sessions to talk to."""
-    pids = subprocess.run(['pgrep', '-x', 'codex'], capture_output=True, text=True).stdout.split()
+    # Absolute paths: the Codex rule runs parley outside the sandbox, so PATH must not pick these.
+    pids = subprocess.run(['/usr/bin/pgrep', '-x', 'codex'], capture_output=True, text=True).stdout.split()
     if not pids:
         return []
-    out = subprocess.run(['lsof', '-a', '-p', ','.join(pids), '-Ffn'], capture_output=True, text=True).stdout
+    out = subprocess.run(['/usr/sbin/lsof', '-a', '-p', ','.join(pids), '-Ffn'], capture_output=True,
+                         text=True).stdout
     procs, pid, fd = {}, None, None
     for line in out.splitlines():
         tag, value = line[:1], line[1:]
@@ -111,6 +120,8 @@ def running_codex():
                     meta = json.loads(f.readline()).get('payload') or {}
             except (OSError, ValueError, AttributeError):
                 continue
+            if not isinstance(meta, dict):
+                continue
             if meta.get('parent_thread_id') or isinstance(meta.get('source'), dict):
                 continue
             thread = ROLLOUT.search(file).group(1)
@@ -124,22 +135,22 @@ def running_codex():
 
 
 def find_codex(key):
-    """A thread ID for key: an ID as given, else the one thread with that exact name."""
+    """A thread ID for key: an ID as given, else the one running thread with that exact name."""
     if UUID.fullmatch(key):
         return key
-    for pool in ([r for r in running_codex() if r['thread']],
-                 [{'thread': r['id'], 'name': r.get('thread_name')} for r in codex_threads()]):
-        found = [r['thread'] for r in pool if r['name'] == key]
-        if len(found) > 1:
-            raise SystemExit('parley: %d Codex threads are named %r; use the thread id from parley list'
-                             % (len(found), key))
-        if found:
-            return found[0]
-    raise SystemExit('parley: no Codex thread named %r; see parley list' % key)
+    found = [r['thread'] for r in running_codex() if r['thread'] and r['name'] == key]
+    if len(found) > 1:
+        raise SystemExit('parley: %d Codex threads are named %r; use the thread id from parley list'
+                         % (len(found), key))
+    if not found:
+        raise SystemExit('parley: no running Codex thread named %r; see parley list' % key)
+    return found[0]
 
 
 def find_claude(key):
     sessions = claude_sessions()
+    if UUID.fullmatch(key):  # a full ID never falls back to names: the session may have exited
+        return next((m for m in sessions if m.get('sessionId') == key), None)
     for match in (lambda m: m.get('sessionId') == key or str(m.get('pid')) == key,
                   lambda m: m.get('name') == key,
                   lambda m: len(key) >= 8 and (m.get('sessionId') or '').startswith(key)):
@@ -179,11 +190,15 @@ def label(address):
     return address
 
 
-def envelope(sender, body):
+def envelope(sender, body, to):
+    """The text the receiver sees. A Codex receiver gets the installed path, which its rule matches.
+    The reply goes in single quotes: in double quotes the shell would expand `...` and $(...), and Codex's
+    rule does not match a heredoc."""
     if not sender:
         return '[parley message from a shell, with no reply address]\n%s' % body
-    return ('[parley message from %s]\n%s\n[To reply, run: parley send %s "<your reply>"]'
-            % (label(sender), body, sender))
+    cmd = (INSTALLED if to == 'codex' else 'parley') + ' send ' + sender
+    return ("[parley message from %s]\n%s\n[To reply, run: %s '<your reply>' (in single quotes; write each ' as '\\'')]"
+            % (label(sender), body, cmd))
 
 
 def send_claude(meta, sender, body):
@@ -203,14 +218,17 @@ def send_claude(meta, sender, body):
     origin = escape(sender or 'shell', quote=True)
     # A body that holds the wrapper's own tags must not close it or open a fake one. Only those tags are
     # escaped: Claude Code shows the text as is, so escaping every < and & would garble code.
-    text = WRAPPER_TAG.sub(lambda m: '&lt;' + m.group(0)[1:], envelope(sender, body))
+    text = WRAPPER_TAG.sub(lambda m: '&lt;' + m.group(0)[1:], envelope(sender, body, 'claude'))
     content = ('<cross-session-message from="parley:%s" from-name="%s" from-mode="default">\n%s\n'
                '</cross-session-message>' % (origin, origin, text))
     message = {'msgV': 1, 'msg_id': str(uuid.uuid4()), 'type': 'user', 'priority': 'next',
                'message': {'role': 'user', 'content': content}, 'from': 'parley:' + (sender or 'shell')}
     with socket.socket(socket.AF_UNIX) as sock:
         sock.settimeout(3)
-        sock.connect(meta['messagingSocketPath'])
+        try:
+            sock.connect(meta['messagingSocketPath'])
+        except PermissionError:
+            raise SystemExit(SANDBOXED)
         sock.sendall(json.dumps({'type': 'auth', 'token': token}).encode() + b'\n'
                      + json.dumps(message, ensure_ascii=False).encode() + b'\n')
         sock.shutdown(socket.SHUT_WR)
@@ -218,9 +236,29 @@ def send_claude(meta, sender, body):
     print('sent to claude:%s' % (meta.get('name') or meta.get('sessionId')))
 
 
+def codex_bin():
+    """The codex program to run. The Codex rule runs parley outside the sandbox, so skip any PATH entry a
+    sandboxed agent can write: relative ones, the working directory (direnv's PATH_add node_modules/.bin)
+    and temp directories."""
+    for path in CODEX_HOMES:
+        if os.access(path, os.X_OK):
+            return path
+    cwd = os.path.realpath(os.getcwd())
+    unsafe = [cwd] + [os.path.realpath(d) for d in ('/tmp', '/private/tmp', os.environ.get('TMPDIR') or '/tmp')]
+    safe = [d for d in os.environ.get('PATH', '').split(os.pathsep)
+            if os.path.isabs(d) and not any(os.path.realpath(d) == u or os.path.realpath(d).startswith(u + os.sep)
+                                            for u in unsafe)]
+    found = shutil.which('codex', path=os.pathsep.join(safe)) if safe else None
+    if not found:
+        raise SystemExit('parley: codex not found outside the workspace and temp directories')
+    return found
+
+
 def send_codex(thread, sender, body):
-    result = subprocess.run(['codex', 'queue', '--thread', thread, '--message', envelope(sender, body)],
+    result = subprocess.run([codex_bin(), 'queue', '--thread', thread, '--message', envelope(sender, body, 'codex')],
                             capture_output=True, text=True)
+    if result.returncode and 'Operation not permitted' in result.stderr:
+        raise SystemExit(SANDBOXED)
     if result.returncode:
         raise SystemExit('parley: codex queue failed: ' + (result.stderr.strip() or result.stdout.strip()))
     print('queued for codex:%s' % thread)
@@ -263,8 +301,11 @@ def send(args):
     else:
         thread = find_codex(key)
         send_codex(thread, sender, body)
-        if not any(r['thread'] == thread for r in running_codex()):
-            print('note: no running Codex has this thread open; it gets the message when resumed')
+        try:  # best effort: the message is already queued, and a retry would send it twice
+            if not any(r['thread'] == thread for r in running_codex()):
+                print('note: no running Codex has this thread open; it gets the message when resumed')
+        except Exception:
+            pass
 
 
 def show():

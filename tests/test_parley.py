@@ -115,12 +115,12 @@ class Identity(Base):
 
 class Envelope(Base):
     def test_reply_line_uses_the_address(self):
-        text = parley.envelope('codex:' + THREAD, 'hello')
+        text = parley.envelope('codex:' + THREAD, 'hello', to='claude')
         self.assertIn('hello', text)
-        self.assertTrue(text.endswith('[To reply, run: parley send codex:%s "<your reply>"]' % THREAD))
+        self.assertTrue(text.splitlines()[-1].startswith("[To reply, run: parley send codex:%s '" % THREAD))
 
     def test_no_reply_line_without_address(self):
-        text = parley.envelope(None, 'hello')
+        text = parley.envelope(None, 'hello', to='codex')
         self.assertNotIn('To reply', text)
         self.assertIn('no reply address', text)
 
@@ -208,8 +208,100 @@ class Delivery(Base):
         with mock.patch.object(parley.subprocess, 'run', return_value=done) as run:
             self.run_main('send', 'codex:' + THREAD, 'hi; $(whoami)')
         argv = run.call_args[0][0]
-        self.assertEqual(argv[:4], ['codex', 'queue', '--thread', THREAD])
+        self.assertEqual(argv[1:4], ['queue', '--thread', THREAD])
         self.assertIn('hi; $(whoami)', argv[5])
+
+
+class TrustedPrograms(Base):
+    """The Codex rule runs parley outside the sandbox, so nothing it runs may come from a path a
+    sandboxed agent can write: the working directory (direnv's PATH_add node_modules/.bin) or temp."""
+
+    def test_interpreter_is_pinned(self):
+        self.assertEqual((ROOT / 'parley').read_text().splitlines()[0], '#!/usr/bin/python3')
+
+    def test_system_tools_use_absolute_paths(self):
+        calls = []
+        def run(argv, **kw):
+            calls.append(argv[0])
+            return mock.Mock(stdout='')
+        mock.patch.stopall()
+        with mock.patch.object(parley.subprocess, 'run', side_effect=run):
+            parley.running_codex()
+        self.assertEqual(calls, ['/usr/bin/pgrep'])
+
+    def test_codex_from_workspace_path_is_skipped(self):
+        work = self.root / 'w'
+        (work / 'node_modules' / '.bin').mkdir(parents=True)
+        fake = work / 'node_modules' / '.bin' / 'codex'
+        fake.write_text('#!/bin/sh\n')
+        fake.chmod(0o755)
+        good = Path(tempfile.mkdtemp(prefix='.pt', dir=ROOT / 'tests'))  # outside the temp dirs
+        self.addCleanup(shutil.rmtree, good, True)
+        (good / 'codex').write_text('#!/bin/sh\n')
+        (good / 'codex').chmod(0o755)
+        os.environ['PATH'] = '%s:%s' % (work / 'node_modules' / '.bin', good)
+        with mock.patch.object(parley, 'CODEX_HOMES', []), mock.patch('os.getcwd', return_value=str(work)):
+            self.assertEqual(parley.codex_bin(), str(good / 'codex'))
+
+    def test_codex_from_relative_or_temp_path_is_skipped(self):
+        os.environ['PATH'] = '.:bin:/tmp:/private/tmp'
+        with mock.patch.object(parley, 'CODEX_HOMES', []), mock.patch('os.getcwd', return_value='/nowhere'):
+            with self.assertRaises(SystemExit):
+                parley.codex_bin()
+
+    def test_known_install_location_wins(self):
+        good = self.root / 'k'
+        good.mkdir()
+        (good / 'codex').write_text('#!/bin/sh\n')
+        (good / 'codex').chmod(0o755)
+        os.environ['PATH'] = '/tmp'
+        with mock.patch.object(parley, 'CODEX_HOMES', [str(good / 'codex')]):
+            self.assertEqual(parley.codex_bin(), str(good / 'codex'))
+
+
+class ReviewRound1(Base):
+    def test_full_id_never_matches_a_name(self):
+        # The original session exited; another one is named with its ID.
+        self.add_claude(11, OTHER_ID, name=CLAUDE_ID)
+        self.assertIsNone(parley.find_claude(CLAUDE_ID))
+
+    def test_reply_line_uses_single_quotes_only(self):
+        # Codex's rule does not match a heredoc, so the reply line offers single quotes only.
+        text = parley.envelope('claude:' + CLAUDE_ID, 'hi', to='claude')
+        footer = text.splitlines()[-1]
+        self.assertIn("parley send claude:%s '" % CLAUDE_ID, footer)
+        self.assertNotIn('pipe', footer)
+        self.assertNotIn('"', footer)
+
+    def test_sandbox_block_names_the_installed_path(self):
+        self.add_claude(11, OTHER_ID, name='peer')
+        self.as_codex(THREAD)
+        with mock.patch.object(parley.socket.socket, 'connect', side_effect=PermissionError(1, 'no')):
+            with self.assertRaises(SystemExit) as caught:
+                parley.main(['send', 'claude:' + OTHER_ID, 'hi'])
+        self.assertIn(parley.INSTALLED, str(caught.exception))
+
+    def test_reply_line_for_codex_uses_the_installed_path(self):
+        text = parley.envelope('claude:' + CLAUDE_ID, 'hi', to='codex')
+        self.assertIn('%s send claude:%s' % (parley.INSTALLED, CLAUDE_ID), text.splitlines()[-1])
+        self.assertTrue(os.path.isabs(parley.INSTALLED))
+
+    def test_codex_name_resolves_only_among_running_threads(self):
+        (self.codex / 'session_index.jsonl').write_text(json.dumps({'id': THREAD, 'thread_name': 'old'}) + '\n')
+        with self.assertRaises(SystemExit):
+            parley.find_codex('old')
+
+    def test_status_check_after_queue_cannot_fail_the_send(self):
+        self.add_claude(10, CLAUDE_ID, name='me')
+        self.as_claude(10, CLAUDE_ID)
+        def broken():
+            raise FileNotFoundError('lsof')
+        done = mock.Mock(returncode=0, stdout='', stderr='')
+        with mock.patch.object(parley, 'running_codex', broken), \
+                mock.patch.object(parley, 'codex_bin', lambda: '/x/codex'), \
+                mock.patch.object(parley.subprocess, 'run', return_value=done):
+            out = self.run_main('send', 'codex:' + THREAD, 'hi')
+        self.assertIn('queued', out)
 
 
 class Discovery(Base):
@@ -225,8 +317,10 @@ class Discovery(Base):
         sub = self.root / ('rollout-2026-11-27T19-23-10-%s.jsonl' % THREAD2)
         sub.write_text(json.dumps({'payload': {'source': {'subagent': {'other': 'guardian'}},
                                                'parent_thread_id': THREAD}}) + '\n')
-        lsof = 'p5\nfcwd\nn/w/p\nf20\nn%s\nf21\nn%s\np6\nfcwd\nn/w/q\n' % (roll, sub)
-        results = {'pgrep': mock.Mock(stdout='5\n6\n'), 'lsof': mock.Mock(stdout=lsof)}
+        bad = self.root / ('rollout-2026-11-27T19-23-11-%s.jsonl' % OTHER_ID)
+        bad.write_text(json.dumps({'payload': ['not', 'a', 'mapping']}) + '\n')
+        lsof = 'p5\nfcwd\nn/w/p\nf20\nn%s\nf21\nn%s\nf22\nn%s\np6\nfcwd\nn/w/q\n' % (roll, sub, bad)
+        results = {'/usr/bin/pgrep': mock.Mock(stdout='5\n6\n'), '/usr/sbin/lsof': mock.Mock(stdout=lsof)}
         with mock.patch.object(parley.subprocess, 'run', side_effect=lambda argv, **kw: results[argv[0]]):
             rows = parley.running_codex()
         self.assertEqual(rows, [dict(pid=5, thread=THREAD, cwd='/w/p', name=None, kind='tui'),

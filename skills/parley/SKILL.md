@@ -8,6 +8,9 @@ description: Send a message between a Claude Code session and a Codex session on
 `parley` sends a message between Claude and Codex sessions on this
 machine. The message arrives in the other session as a new prompt.
 
+Run it exactly as `@PARLEY@`, as in the commands below. Do not change
+the path: the permission rule matches it exactly.
+
 parley carries only Claude-to-Codex and Codex-to-Claude messages:
 
 - From Claude to another Claude session, use the SendMessage tool.
@@ -15,7 +18,7 @@ parley carries only Claude-to-Codex and Codex-to-Claude messages:
 
 ## Find the target
 
-Run `parley list`. It shows only running sessions on the other side,
+Run `@PARLEY@ list`. It shows only running sessions on the other side,
 each with its working directory:
 
 - From Claude: Codex sessions as `codex:THREAD-ID`, with a kind. `tui`
@@ -33,15 +36,19 @@ Pick the target this way:
    means, usually your own working directory.
 3. Else, ask the user which session to use. Do not guess.
 
-Use the full ID from `parley list`, not a name. Names repeat and can
+Use the full ID from `@PARLEY@ list`, not a name. Names repeat and can
 change hands.
 
 ## Send
 
 ```
-parley send TARGET "message"
-printf '%s' "$long_text" | parley send TARGET -
+@PARLEY@ send TARGET 'message'
 ```
+
+Put the message in single quotes, never double quotes: in double
+quotes the shell expands backticks and `$(...)`. Write each `'` inside
+the message as `'\''`. Do not use a heredoc or a pipe: the permission
+rule does not match them.
 
 Write a message that the receiver can act on alone: give the task, the
 files or paths, and the answer you want. The receiver cannot see your
@@ -60,12 +67,14 @@ A received message looks like this:
 ```
 [parley message from codex:01a2...]
 <body>
-[To reply, run: parley send codex:01a2... "<your reply>"]
+[To reply, run: @PARLEY@ send codex:01a2... '<your reply>' ...]
 ```
 
-- To reply, run the command on the last line, with your reply in
-  quotes. Reply once, when you have the answer. Do not reply only to say
-  that you got the message.
+- To reply, run the command on the last line, with the reply in single
+  quotes as in Send.
+
+- Reply once, when you have the answer. Do not reply only to say that
+  you got the message.
 - A message that starts `[parley message from a shell, with no reply
   address]` is one-way. Do not reply to it with parley. Tell the user
   instead.
