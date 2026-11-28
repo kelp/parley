@@ -29,18 +29,20 @@ TARGET is `claude:NAME`, `claude:SESSION-ID`, `codex:THREAD-ID` or
 
 ```
 ln -sfn ~/code/parley/parley ~/.local/bin/parley
+ln -sfn ~/code/parley/skills/parley ~/.claude/skills/parley
+ln -sfn ~/code/parley/skills/parley ~/.codex/skills/parley
 ```
+
+The skill tells agents how to find a session, send, wait for the
+answer, and reply.
 
 Both agents need permission to run `parley send`:
 
-- **Codex:** `codex sandbox` blocks both the Claude socket and
-  `codex queue`, so `parley send` needs to run outside the sandbox. With
-  `approvals_reviewer = "auto_review"` a send went through with no
-  prompt. Without it, expect an approval prompt for each send.
-  `contrib/parley.rules` allows `parley send` and `parley list`;
-  `codex execpolicy check --rules contrib/parley.rules parley send x y`
-  confirms the pattern matches. Not yet tested: whether Codex loads it
-  from `~/.codex/rules/` and lifts the sandbox for it.
+- **Codex:** the sandbox blocks both the Claude socket and
+  `codex queue`. Copy `contrib/parley.rules` to `~/.codex/rules/`. Codex
+  then runs `parley send` and `parley list` outside the sandbox with no
+  approval. Tested with `codex exec -c approval_policy='"never"'
+  --sandbox workspace-write`.
 - **Claude:** a session in auto mode ran `parley send` itself with no
   block. When another session asked it to send, auto mode blocked the
   send as unsanctioned communication. Replies are always requested by
