@@ -205,7 +205,8 @@ class Delivery(Base):
         self.as_claude(10, CLAUDE_ID)
         self.running = [dict(pid=5, thread=THREAD, cwd='/w', name='t', kind='tui')]
         done = mock.Mock(returncode=0, stdout='', stderr='')
-        with mock.patch.object(parley.subprocess, 'run', return_value=done) as run:
+        with mock.patch.object(parley.subprocess, 'run', return_value=done) as run, \
+                mock.patch.object(parley, 'codex_bin', lambda: '/x/codex'):
             self.run_main('send', 'codex:' + THREAD, 'hi; $(whoami)')
         argv = run.call_args[0][0]
         self.assertEqual(argv[1:4], ['queue', '--thread', THREAD])
@@ -223,28 +224,19 @@ class TrustedPrograms(Base):
         calls = []
         def run(argv, **kw):
             calls.append(argv[0])
-            return mock.Mock(stdout='')
+            return mock.Mock(stdout='', returncode=1)
         mock.patch.stopall()
         with mock.patch.object(parley.subprocess, 'run', side_effect=run):
             parley.running_codex()
         self.assertEqual(calls, ['/usr/bin/pgrep'])
 
-    def test_codex_from_workspace_path_is_skipped(self):
-        work = self.root / 'w'
-        (work / 'node_modules' / '.bin').mkdir(parents=True)
-        fake = work / 'node_modules' / '.bin' / 'codex'
-        fake.write_text('#!/bin/sh\n')
-        fake.chmod(0o755)
-        good = Path(tempfile.mkdtemp(prefix='.pt', dir=ROOT / 'tests'))  # outside the temp dirs
+    def test_codex_never_comes_from_path(self):
+        good = Path(tempfile.mkdtemp(prefix='.pt', dir=ROOT / 'tests'))
         self.addCleanup(shutil.rmtree, good, True)
         (good / 'codex').write_text('#!/bin/sh\n')
         (good / 'codex').chmod(0o755)
-        os.environ['PATH'] = '%s:%s' % (work / 'node_modules' / '.bin', good)
-        with mock.patch.object(parley, 'CODEX_HOMES', []), mock.patch('os.getcwd', return_value=str(work)):
-            self.assertEqual(parley.codex_bin(), str(good / 'codex'))
-
-    def test_codex_from_relative_or_temp_path_is_skipped(self):
-        os.environ['PATH'] = '.:bin:/tmp:/private/tmp'
+        os.environ['PATH'] = str(good)
+        # A Codex working in a subdirectory: cwd does not cover the writable workspace root.
         with mock.patch.object(parley, 'CODEX_HOMES', []), mock.patch('os.getcwd', return_value='/nowhere'):
             with self.assertRaises(SystemExit):
                 parley.codex_bin()
@@ -304,6 +296,42 @@ class ReviewRound1(Base):
         self.assertIn('queued', out)
 
 
+class ReviewRound2(Base):
+    def lsof_rows(self, first_line):
+        mock.patch.stopall()
+        for p in (mock.patch.object(parley, 'CLAUDE_DIR', self.claude),
+                  mock.patch.object(parley, 'CODEX_DIR', self.codex)):
+            p.start()
+            self.addCleanup(p.stop)
+        roll = self.root / ('rollout-2026-11-27T19-23-09-%s.jsonl' % THREAD)
+        roll.write_text(first_line + '\n')
+        results = {'/usr/bin/pgrep': mock.Mock(stdout='5\n', returncode=0),
+                   '/usr/sbin/lsof': mock.Mock(stdout='p5\nfcwd\nn/w\nf20\nn%s\n' % roll, returncode=0)}
+        with mock.patch.object(parley.subprocess, 'run', side_effect=lambda argv, **kw: results[argv[0]]):
+            return parley.running_codex()
+
+    def test_rollout_without_session_metadata_is_not_a_thread(self):
+        for line in ('{"payload": []}', '{"payload": null}', '{}',
+                     '{"type": "response_item", "payload": {"cwd": "/w"}}'):
+            rows = self.lsof_rows(line)
+            self.assertFalse([r for r in rows if r['thread']], line)
+
+    def test_real_session_metadata_is_a_thread(self):
+        rows = self.lsof_rows(json.dumps({'type': 'session_meta', 'payload': {'cwd': '/w', 'originator': 'codex-tui'}}))
+        self.assertEqual([r['thread'] for r in rows], [THREAD])
+
+    def test_pgrep_failure_is_an_error_not_an_empty_list(self):
+        mock.patch.stopall()
+        with mock.patch.object(parley.subprocess, 'run', return_value=mock.Mock(stdout='', returncode=3)):
+            with self.assertRaises(SystemExit):
+                parley.running_codex()
+
+    def test_pgrep_no_match_is_an_empty_list(self):
+        mock.patch.stopall()
+        with mock.patch.object(parley.subprocess, 'run', return_value=mock.Mock(stdout='', returncode=1)):
+            self.assertEqual(parley.running_codex(), [])
+
+
 class Discovery(Base):
     def test_codex_index_skips_non_object_lines(self):
         (self.codex / 'session_index.jsonl').write_text('null\n42\n{"id": "%s"}\n' % THREAD)
@@ -313,14 +341,16 @@ class Discovery(Base):
         mock.patch.stopall()  # use the real running_codex
         self.setUp_real()
         roll = self.root / ('rollout-2026-11-27T19-23-09-%s.jsonl' % THREAD)
-        roll.write_text(json.dumps({'payload': {'cwd': '/w/p', 'originator': 'codex-tui', 'source': 'cli'}}) + '\n')
+        roll.write_text(json.dumps({'type': 'session_meta',
+                                    'payload': {'cwd': '/w/p', 'originator': 'codex-tui', 'source': 'cli'}}) + '\n')
         sub = self.root / ('rollout-2026-11-27T19-23-10-%s.jsonl' % THREAD2)
-        sub.write_text(json.dumps({'payload': {'source': {'subagent': {'other': 'guardian'}},
+        sub.write_text(json.dumps({'type': 'session_meta', 'payload': {'source': {'subagent': {'other': 'guardian'}},
                                                'parent_thread_id': THREAD}}) + '\n')
         bad = self.root / ('rollout-2026-11-27T19-23-11-%s.jsonl' % OTHER_ID)
         bad.write_text(json.dumps({'payload': ['not', 'a', 'mapping']}) + '\n')
         lsof = 'p5\nfcwd\nn/w/p\nf20\nn%s\nf21\nn%s\nf22\nn%s\np6\nfcwd\nn/w/q\n' % (roll, sub, bad)
-        results = {'/usr/bin/pgrep': mock.Mock(stdout='5\n6\n'), '/usr/sbin/lsof': mock.Mock(stdout=lsof)}
+        results = {'/usr/bin/pgrep': mock.Mock(stdout='5\n6\n', returncode=0),
+                   '/usr/sbin/lsof': mock.Mock(stdout=lsof, returncode=0)}
         with mock.patch.object(parley.subprocess, 'run', side_effect=lambda argv, **kw: results[argv[0]]):
             rows = parley.running_codex()
         self.assertEqual(rows, [dict(pid=5, thread=THREAD, cwd='/w/p', name=None, kind='tui'),
