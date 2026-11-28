@@ -69,7 +69,7 @@ def claude_sessions():
 
 
 def codex_threads():
-    """Threads from session_index.jsonl, newest first. The index lists every thread, running or not."""
+    """Threads from session_index.jsonl, used for names. The index lists every thread, running or not."""
     threads = {}
     try:
         lines = (CODEX_DIR / 'session_index.jsonl').read_text().splitlines()
@@ -82,7 +82,7 @@ def codex_threads():
             continue
         if isinstance(row, dict) and row.get('id'):
             threads[row['id']] = row
-    return sorted(threads.values(), key=lambda r: r.get('updated_at') or '', reverse=True)
+    return list(threads.values())
 
 
 ROLLOUT = re.compile(r'rollout-.*-([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\.jsonl$')
@@ -103,8 +103,9 @@ def running_codex():
         return []
     listed = subprocess.run(['/usr/sbin/lsof', '-a', '-p', ','.join(pids), '-Ffn'], capture_output=True, text=True)
     out = listed.stdout
-    # lsof exits 1 when one process ended while it ran; with no output at all, it failed.
-    if listed.returncode and not out.strip():
+    # lsof exits 1 when one process ended while it ran. Any other failure, or no output, means the scan
+    # is incomplete, and a partial list could make a name look unique.
+    if listed.returncode not in (0, 1) or (listed.returncode and not out.strip()):
         raise DiscoveryError('cannot read Codex processes (lsof exit %d: %s)'
                              % (listed.returncode, (listed.stderr or '').strip()[:200]))
     procs, pid, fd = {}, None, None
@@ -306,7 +307,7 @@ def send(args):
         try:  # best effort: the message is already queued, and a retry would send it twice
             if not any(r['thread'] == thread for r in running_codex()):
                 print('note: no running Codex has this thread open; it gets the message when resumed')
-        except (DiscoveryError, OSError):
+        except Exception:  # the send is done; nothing here may change its result
             pass
 
 

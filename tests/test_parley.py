@@ -368,6 +368,32 @@ class ReviewRound3(Base):
                 REAL_RUNNING_CODEX()
 
 
+class ReviewRound4(Base):
+    def test_lsof_killed_after_partial_output_is_a_discovery_error(self):
+        results = {'/usr/bin/pgrep': mock.Mock(stdout='5\n6\n', returncode=0),
+                   '/usr/sbin/lsof': mock.Mock(stdout='p5\nfcwd\nn/w\n', returncode=-15, stderr='')}
+        with mock.patch.object(parley.subprocess, 'run', side_effect=lambda argv, **kw: results[argv[0]]):
+            with self.assertRaises(parley.DiscoveryError):
+                REAL_RUNNING_CODEX()
+
+    def test_any_error_in_the_status_check_leaves_the_send_successful(self):
+        self.add_claude(10, CLAUDE_ID, name='me')
+        self.as_claude(10, CLAUDE_ID)
+        def broken():
+            raise TypeError('bad index row')
+        done = mock.Mock(returncode=0, stdout='', stderr='')
+        with mock.patch.object(parley, 'running_codex', broken), \
+                mock.patch.object(parley, 'codex_bin', lambda: '/x/codex'), \
+                mock.patch.object(parley.subprocess, 'run', return_value=done):
+            out = self.run_main('send', 'codex:' + THREAD, 'hi')
+        self.assertIn('queued', out)
+
+    def test_index_with_mixed_timestamps_does_not_crash(self):
+        (self.codex / 'session_index.jsonl').write_text(
+            '{"id": "%s", "updated_at": 5}\n{"id": "%s", "updated_at": "x"}\n' % (THREAD, THREAD2))
+        self.assertEqual(sorted(r['id'] for r in parley.codex_threads()), sorted([THREAD, THREAD2]))
+
+
 class Discovery(Base):
     def test_codex_index_skips_non_object_lines(self):
         (self.codex / 'session_index.jsonl').write_text('null\n42\n{"id": "%s"}\n' % THREAD)
