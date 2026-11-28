@@ -20,6 +20,7 @@ assert spec
 parley = importlib.util.module_from_spec(spec)
 loader.exec_module(parley)
 
+REAL_RUNNING_CODEX = parley.running_codex
 CLAUDE_ID = '945f1d27-0000-4000-8000-000000000001'
 OTHER_ID = '945f1d27-0000-4000-8000-000000000002'
 THREAD = '01a2202d-9ac3-7320-964b-a429563e4815'
@@ -323,13 +324,48 @@ class ReviewRound2(Base):
     def test_pgrep_failure_is_an_error_not_an_empty_list(self):
         mock.patch.stopall()
         with mock.patch.object(parley.subprocess, 'run', return_value=mock.Mock(stdout='', returncode=3)):
-            with self.assertRaises(SystemExit):
+            with self.assertRaises(parley.DiscoveryError):
                 parley.running_codex()
 
     def test_pgrep_no_match_is_an_empty_list(self):
         mock.patch.stopall()
         with mock.patch.object(parley.subprocess, 'run', return_value=mock.Mock(stdout='', returncode=1)):
             self.assertEqual(parley.running_codex(), [])
+
+
+class ReviewRound3(Base):
+    def test_discovery_failure_after_queue_does_not_fail_the_send(self):
+        self.add_claude(10, CLAUDE_ID, name='me')
+        self.as_claude(10, CLAUDE_ID)
+        queued = mock.Mock(returncode=0, stdout='', stderr='')
+        pgrep_fails = mock.Mock(returncode=3, stdout='', stderr='boom')
+        def run(argv, **kw):
+            return pgrep_fails if argv[0] == '/usr/bin/pgrep' else queued
+        with mock.patch.object(parley, 'running_codex', REAL_RUNNING_CODEX), \
+                mock.patch.object(parley, 'codex_bin', lambda: '/x/codex'), \
+                mock.patch.object(parley.subprocess, 'run', side_effect=run):
+            out = self.run_main('send', 'codex:' + THREAD, 'hi')
+        self.assertIn('queued', out)
+        self.assertNotIn('no running Codex', out)
+
+    def test_discovery_failure_is_reported_by_list(self):
+        with mock.patch.object(parley, 'running_codex', REAL_RUNNING_CODEX), \
+                mock.patch.object(parley.subprocess, 'run', return_value=mock.Mock(returncode=3, stdout='')):
+            with self.assertRaises(SystemExit) as caught:
+                parley.main(['list'])
+        self.assertIn('pgrep', str(caught.exception))
+
+    def test_lsof_failure_with_no_output_is_a_discovery_error(self):
+        results = {'/usr/bin/pgrep': mock.Mock(stdout='5\n', returncode=0),
+                   '/usr/sbin/lsof': mock.Mock(stdout='', returncode=1, stderr='lsof: no')}
+        with mock.patch.object(parley.subprocess, 'run', side_effect=lambda argv, **kw: results[argv[0]]):
+            with self.assertRaises(parley.DiscoveryError):
+                REAL_RUNNING_CODEX()
+
+    def test_pgrep_killed_by_a_signal_is_a_discovery_error(self):
+        with mock.patch.object(parley.subprocess, 'run', return_value=mock.Mock(stdout='', returncode=-9)):
+            with self.assertRaises(parley.DiscoveryError):
+                REAL_RUNNING_CODEX()
 
 
 class Discovery(Base):

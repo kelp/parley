@@ -42,6 +42,10 @@ A bare NAME means a session on the other side: a Codex thread from Claude,
 a Claude session from Codex. parley carries only Claude-Codex messages."""
 
 
+class DiscoveryError(Exception):
+    """Codex discovery could not finish, so parley cannot say which sessions run."""
+
+
 def alive(pid):
     try:
         os.kill(pid, 0)
@@ -92,13 +96,17 @@ def running_codex():
     Reviewer and other subagent threads are left out: they are not sessions to talk to."""
     # Absolute paths: the Codex rule runs parley outside the sandbox, so PATH must not pick these.
     found = subprocess.run(['/usr/bin/pgrep', '-x', 'codex'], capture_output=True, text=True)
-    if found.returncode > 1:
-        raise SystemExit('parley: cannot list Codex processes (pgrep exit %d)' % found.returncode)
+    if found.returncode not in (0, 1):  # 1 is "no match"; above 1, or killed by a signal, is a failure
+        raise DiscoveryError('cannot list Codex processes (pgrep exit %d)' % found.returncode)
     pids = found.stdout.split()
     if not pids:
         return []
-    out = subprocess.run(['/usr/sbin/lsof', '-a', '-p', ','.join(pids), '-Ffn'], capture_output=True,
-                         text=True).stdout
+    listed = subprocess.run(['/usr/sbin/lsof', '-a', '-p', ','.join(pids), '-Ffn'], capture_output=True, text=True)
+    out = listed.stdout
+    # lsof exits 1 when one process ended while it ran; with no output at all, it failed.
+    if listed.returncode and not out.strip():
+        raise DiscoveryError('cannot read Codex processes (lsof exit %d: %s)'
+                             % (listed.returncode, (listed.stderr or '').strip()[:200]))
     procs, pid, fd = {}, None, None
     for line in out.splitlines():
         tag, value = line[:1], line[1:]
@@ -298,7 +306,7 @@ def send(args):
         try:  # best effort: the message is already queued, and a retry would send it twice
             if not any(r['thread'] == thread for r in running_codex()):
                 print('note: no running Codex has this thread open; it gets the message when resumed')
-        except Exception:
+        except (DiscoveryError, OSError):
             pass
 
 
@@ -325,6 +333,13 @@ def show():
 
 
 def main(argv):
+    try:
+        dispatch(argv)
+    except DiscoveryError as error:
+        raise SystemExit('parley: %s' % error)
+
+
+def dispatch(argv):
     command, args = (argv[0], argv[1:]) if argv else ('', [])
     if command == 'list':
         show()
