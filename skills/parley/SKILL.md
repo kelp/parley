@@ -10,13 +10,24 @@ message arrives in that session as a new prompt.
 
 ## Find the target
 
-Run `parley list`. It shows:
+Run `parley list`. It shows only running sessions, each with its
+working directory:
 
-- running Claude sessions as `claude:NAME`
-- Codex threads updated in the last 24 hours as `codex:THREAD-ID`. A
-  thread in this list is not always running.
+- Claude sessions as `claude:NAME`
+- Codex sessions as `codex:THREAD-ID`, with a kind: `tui` is a person's
+  interactive session, `exec` is a one-shot job, and `claude` is a
+  thread that a Claude session started
+- a Codex with no thread yet as `(no thread yet)`. It cannot receive a
+  message until it gets its first prompt. Tell the user to type one.
 
-If more than one session fits the user's request, ask the user which one.
+Pick the target this way:
+
+1. Use the session the user names, if they name one.
+2. Else, use the one session of the right kind whose directory is the
+   project the user means, usually your own working directory.
+3. Else, ask the user which session to use. Do not guess.
+
+Use the full `codex:THREAD-ID`, not the thread name. Names repeat.
 
 ## Send
 

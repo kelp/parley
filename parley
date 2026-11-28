@@ -7,21 +7,20 @@ To Claude: the session's cross-session inbox socket, the one SendMessage
 uses. This protocol is internal to Claude Code (peerProtocol 1), so a
 Claude Code update can break it.
 """
-import calendar
 import glob
 import json
 import os
+import re
 import socket
 import subprocess
 import sys
-import time
 import uuid
 from html import escape
 from pathlib import Path
 
 CLAUDE_DIR = Path(os.environ.get('CLAUDE_CONFIG_DIR') or Path.home() / '.claude')
 CODEX_DIR = Path(os.environ.get('CODEX_HOME') or Path.home() / '.codex')
-RECENT = 24 * 3600
+UUID = re.compile(r'[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}')
 
 USAGE = """usage:
   parley list                      show Claude sessions and recent Codex threads
@@ -68,9 +67,72 @@ def codex_threads():
             row = json.loads(line)
         except ValueError:
             continue
-        if row.get('id'):
+        if isinstance(row, dict) and row.get('id'):
             threads[row['id']] = row
     return sorted(threads.values(), key=lambda r: r.get('updated_at') or '', reverse=True)
+
+
+ROLLOUT = re.compile(r'rollout-.*-([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\.jsonl$')
+KINDS = {'codex-tui': 'tui', 'codex_exec': 'exec', 'Claude Code': 'claude'}
+
+
+def running_codex():
+    """Running Codex processes and the threads they have open, from lsof.
+
+    A process with no thread yet (a TUI before its first prompt) gets one row with thread None.
+    Reviewer and other subagent threads are left out: they are not sessions to talk to."""
+    pids = subprocess.run(['pgrep', '-x', 'codex'], capture_output=True, text=True).stdout.split()
+    if not pids:
+        return []
+    out = subprocess.run(['lsof', '-a', '-p', ','.join(pids), '-Ffn'], capture_output=True, text=True).stdout
+    procs, pid, fd = {}, None, None
+    for line in out.splitlines():
+        tag, value = line[:1], line[1:]
+        if tag == 'p':
+            pid, fd = int(value), None
+            procs[pid] = {'cwd': None, 'files': []}
+        elif tag == 'f':
+            fd = value
+        elif tag == 'n' and pid:
+            if fd == 'cwd':
+                procs[pid]['cwd'] = value
+            elif ROLLOUT.search(value) and value not in procs[pid]['files']:
+                procs[pid]['files'].append(value)
+    names = {r['id']: r.get('thread_name') for r in codex_threads()}
+    rows = []
+    for pid, proc in sorted(procs.items()):
+        threads = []
+        for file in proc['files']:
+            try:
+                with open(file) as f:
+                    meta = json.loads(f.readline()).get('payload') or {}
+            except (OSError, ValueError, AttributeError):
+                continue
+            if meta.get('parent_thread_id') or isinstance(meta.get('source'), dict):
+                continue
+            thread = ROLLOUT.search(file).group(1)
+            threads.append({'pid': pid, 'thread': thread, 'cwd': meta.get('cwd') or proc['cwd'],
+                            'name': names.get(thread),
+                            'kind': KINDS.get(meta.get('originator'), meta.get('originator') or '?')})
+        if not threads and not proc['files']:
+            threads.append({'pid': pid, 'thread': None, 'cwd': proc['cwd'], 'name': None, 'kind': 'tui'})
+        rows += threads
+    return rows
+
+
+def find_codex(key):
+    """A thread ID for key: an ID as given, else the one thread with that exact name."""
+    if UUID.fullmatch(key):
+        return key
+    for pool in ([r for r in running_codex() if r['thread']],
+                 [{'thread': r['id'], 'name': r.get('thread_name')} for r in codex_threads()]):
+        found = [r['thread'] for r in pool if r['name'] == key]
+        if len(found) > 1:
+            raise SystemExit('parley: %d Codex threads are named %r; use the thread id from parley list'
+                             % (len(found), key))
+        if found:
+            return found[0]
+    raise SystemExit('parley: no Codex thread named %r; see parley list' % key)
 
 
 def find_claude(key):
@@ -84,10 +146,6 @@ def find_claude(key):
         if found:
             return found[0]
     return None
-
-
-def codex_name(thread):
-    return next((r.get('thread_name') for r in codex_threads() if r['id'] == thread), None)
 
 
 def me(override=None):
@@ -168,44 +226,39 @@ def send(args):
     if not body.strip():
         raise SystemExit('parley: empty message')
     sender = me(sender)
-    kind, _, key = target.partition(':')
-    if not key:
+    kind, colon, key = target.partition(':')
+    if not colon:
         kind, key = ('claude' if find_claude(target) else 'codex'), target
+    elif not key:
+        raise SystemExit('parley: target %r names no session; see parley list' % target)
     if kind == 'claude':
         meta = find_claude(key)
         if not meta:
             raise SystemExit('parley: no running Claude session named %r; see parley list' % key)
         send_claude(meta, sender, body)
     elif kind == 'codex':
-        send_codex(key, sender, body)
+        thread = find_codex(key)
+        send_codex(thread, sender, body)
+        if not any(r['thread'] == thread for r in running_codex()):
+            print('note: no running Codex has this thread open; it gets the message when resumed')
     else:
         raise SystemExit('parley: target must start with claude: or codex:')
 
 
-def ago(seconds):
-    for unit, size in (('d', 86400), ('h', 3600), ('m', 60)):
-        if seconds >= size:
-            return '%d%s' % (seconds // size, unit)
-    return '%ds' % seconds
-
-
 def show():
     home = str(Path.home())
+    tilde = lambda path: (path or '?').replace(home, '~', 1)
     print('Claude sessions (running):')
     for m in claude_sessions():
-        cwd = (m.get('cwd') or '').replace(home, '~', 1)
         print('  claude:%-28s %-8s %s  [%s]' % (m.get('name') or m.get('sessionId'), m.get('status') or '?',
-                                             cwd, (m.get('sessionId') or '')[:8]))
-    print('Codex threads (updated in the last 24h; may not be running):')
-    now = time.time()
-    for r in codex_threads():
-        try:
-            stamp = calendar.timegm(time.strptime(r['updated_at'][:19], '%Y-%m-%dT%H:%M:%S'))
-        except (KeyError, ValueError):
-            continue
-        if now - stamp > RECENT:
-            break
-        print('  codex:%s  %-5s %s' % (r['id'], ago(int(now - stamp)), (r.get('thread_name') or '')[:60]))
+                                             tilde(m.get('cwd')), (m.get('sessionId') or '')[:8]))
+    print('Codex sessions (running):')
+    for r in running_codex():
+        if r['thread']:
+            print('  codex:%s  %-6s %s  %s' % (r['thread'], r['kind'], tilde(r['cwd']), (r['name'] or '')[:40]))
+        else:
+            print('  (no thread yet)  %-6s %s  pid %d: give it a first prompt to make it reachable'
+                  % (r['kind'], tilde(r['cwd']), r['pid']))
 
 
 def main(argv):

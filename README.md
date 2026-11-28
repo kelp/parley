@@ -4,7 +4,7 @@ Send messages between local Claude Code and Codex sessions by name.
 One Python file, no dependencies, no hooks, no network listener.
 
 ```
-parley list                      Claude sessions and recent Codex threads
+parley list                      running Claude and Codex sessions
 parley send TARGET MESSAGE...    send a message ("-" reads stdin)
 parley whoami                    this session's reply address
 ```
@@ -12,6 +12,17 @@ parley whoami                    this session's reply address
 TARGET is `claude:NAME`, `claude:SESSION-ID`, `codex:THREAD-ID` or
 `codex:NAME`. Each message carries the sender's address and the exact
 `parley send` command to reply with.
+
+## How discovery works
+
+- **Claude:** `~/.claude/sessions/<pid>.json` files whose process is
+  running.
+- **Codex:** `lsof` on each running `codex` process gives its working
+  directory and the thread file it has open. Reviewer and other subagent
+  threads are hidden. A Codex has no thread until its first prompt, so
+  until then it shows as "(no thread yet)" and cannot receive messages.
+- `codex:NAME` resolves to one thread ID, from running threads first. A
+  name that matches more than one thread is refused.
 
 ## How delivery works
 
