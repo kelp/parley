@@ -65,8 +65,9 @@ socket and `codex queue`. Codex matches a rule on the exact program
 path, so the installed rule names `~/.local/bin/parley` by its full
 path, and the Codex copy of the skill tells Codex to run it that way. A
 bare `parley` stays in the sandbox and fails with a message that names
-the right path. The rule does not match a heredoc or a pipe, so
-messages go in single quotes.
+the right path. The rule does not match a heredoc, a pipe, or a
+`'\''` splice, so a message from Codex goes in single quotes with each
+`'` written as `’`.
 
 Nothing that runs outside the sandbox comes from a place a sandboxed
 agent can write:

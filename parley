@@ -27,8 +27,9 @@ WRAPPER_TAG = re.compile(r'</?\s*cross-session-message', re.IGNORECASE)
 # Places where the Codex installer puts codex, outside any agent's workspace.
 # The installed copy, which the Codex rule names. Codex matches the rule on the exact program path.
 INSTALLED = str(Path.home() / '.local/bin/parley')
-SANDBOXED = ('parley: the sandbox blocked this send. In Codex, run parley as %s: the permission rule '
-             'matches that exact path.' % INSTALLED)
+SANDBOXED = ('parley: the sandbox blocked this send. In Codex, run parley as %s, with the message in single '
+             "quotes: the permission rule matches only that form. Write each ' in the message as \u2019, "
+             "not '\\'', because the rule does not match a command with '\\'' in it." % INSTALLED)
 CODEX_HOMES = [str(Path.home() / '.local/bin/codex'), '/opt/homebrew/bin/codex', '/usr/local/bin/codex']
 UUID = re.compile(r'[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}')
 
@@ -208,9 +209,13 @@ def envelope(sender, body, to):
     rule does not match a heredoc."""
     if not sender:
         return '[parley message from a shell, with no reply address]\n%s' % body
-    cmd = (INSTALLED if to == 'codex' else 'parley') + ' send ' + sender
-    return ("[parley message from %s]\n%s\n[To reply, run: %s '<your reply>' (in single quotes; write each ' as '\\'')]"
-            % (label(sender), body, cmd))
+    # Codex's rule does not match a command with '\\'' in it, so a Codex receiver writes \u2019 instead.
+    if to == 'codex':
+        cmd, quote = INSTALLED, "\u2019"
+    else:
+        cmd, quote = 'parley', "'\\''"
+    return ("[parley message from %s]\n%s\n[To reply, run: %s send %s '<your reply>' (in single quotes; write each ' as %s)]"
+            % (label(sender), body, cmd, sender, quote))
 
 
 def send_claude(meta, sender, body):

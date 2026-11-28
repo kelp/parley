@@ -120,6 +120,19 @@ class Envelope(Base):
         self.assertIn('hello', text)
         self.assertTrue(text.splitlines()[-1].startswith("[To reply, run: parley send codex:%s '" % THREAD))
 
+    def test_codex_reply_line_avoids_quote_splicing(self):
+        # Codex's rule does not match a command with '\'' in it, so a Codex receiver writes no straight '.
+        footer = parley.envelope('claude:' + CLAUDE_ID, 'hi', to='codex').splitlines()[-1]
+        self.assertNotIn("'\\''", footer)
+        self.assertIn('’', footer)
+
+    def test_claude_reply_line_keeps_quote_splicing(self):
+        footer = parley.envelope('codex:' + THREAD, 'hi', to='claude').splitlines()[-1]
+        self.assertIn("'\\''", footer)
+
+    def test_sandbox_message_names_the_quote_cause(self):
+        self.assertIn("'\\''", parley.SANDBOXED)
+
     def test_no_reply_line_without_address(self):
         text = parley.envelope(None, 'hello', to='codex')
         self.assertNotIn('To reply', text)
