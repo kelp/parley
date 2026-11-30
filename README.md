@@ -99,3 +99,7 @@ process can write to these inboxes.
 ```
 just test
 ```
+
+## License
+
+MIT. See [LICENSE](LICENSE).
