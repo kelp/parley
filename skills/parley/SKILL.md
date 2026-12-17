@@ -49,11 +49,15 @@ Put the message in single quotes, never double quotes: in double
 quotes the shell expands backticks and `$(...)`. Do not use a heredoc
 or a pipe: the permission rule does not match them.
 
-For each `'` inside the message:
+For a message containing a straight apostrophe, use `send --escaped`.
+First replace every literal `%` with `%25`, then every `'` with `%27`.
+Leave other characters alone. For example, to send `print('100%')`:
 
-- In Codex, write `’`. The Codex rule does not match a command with
-  `'\''` in it, so the sandbox blocks the send.
-- In Claude, write `'\''`.
+```
+@PARLEY@ send --escaped TARGET 'print(%27100%25%27)'
+```
+
+Ordinary `send` passes percent sequences through literally.
 
 Write a message that the receiver can act on alone: give the task, the
 files or paths, and the answer you want. The receiver cannot see your

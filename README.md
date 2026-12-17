@@ -9,9 +9,9 @@ listener. It carries only Claude-to-Codex and Codex-to-Claude messages.
 Claude-to-Claude messages use Claude Code's own SendMessage tool.
 
 ```
-parley list                      running sessions on the other side
-parley send TARGET MESSAGE...    send a message ("-" reads stdin)
-parley whoami                    this session's reply address
+parley list                                  running sessions on the other side
+parley send [--escaped] TARGET MESSAGE...    send a message ("-" reads stdin)
+parley whoami                                this session's reply address
 ```
 
 TARGET is `claude:SESSION-ID`, `claude:NAME`, `codex:THREAD-ID` or
@@ -22,6 +22,15 @@ TARGET is `claude:SESSION-ID`, `claude:NAME`, `codex:THREAD-ID` or
 - macOS, with `/usr/bin/python3`
 - Claude Code and the Codex CLI (tested with codex-cli 0.172.0)
 - [just](https://just.systems) to install
+
+If Codex is installed outside the three locations listed below, link the
+trusted executable into `~/.local/bin/codex` before installing. Keep the
+link target outside all writable Codex workspaces.
+
+```
+mkdir -p ~/.local/bin
+ln -s /absolute/path/to/codex ~/.local/bin/codex
+```
 
 ## Install
 
@@ -64,6 +73,11 @@ Each message carries the sender's address as an ID, never a name,
 because a name can change hands. A message sent from a plain shell has
 no reply address.
 
+When both agent IDs are present, parley checks the nearest enclosing agent
+with `/bin/ps`. If it cannot identify the sender, it stops before sending.
+The installed rule covers `send` and `list`. In a nested session, `whoami`
+also needs permission to read the process tree.
+
 ## Codex sandbox
 
 The Codex sandbox blocks both the Claude socket and `codex queue`. The
@@ -77,11 +91,17 @@ sandbox with no approval. The rule matches only this form:
 - The program must be the full installed path. A bare `parley` stays in
   the sandbox and fails with a message that names the path.
 - The rule does not match a heredoc, a pipe, or a `'\''` quote splice.
-  The skill tells Codex to write each `'` in a message as `’`.
+  To send a straight apostrophe, use `send --escaped`. Encode literal
+  `%` as `%25` first, then `'` as `%27`. For example, the following sends
+  `print('100%')` exactly. Ordinary sends leave percent sequences intact.
+
+```
+/Users/you/.local/bin/parley send --escaped TARGET 'print(%27100%25%27)'
+```
 
 Nothing that runs outside the sandbox comes from a place that a
-sandboxed agent can write: parley runs `/usr/bin/python3`, `pgrep` and
-`lsof` by absolute path, and `codex` only from `~/.local/bin`,
+sandboxed agent can write: parley runs `/usr/bin/python3`, `/bin/ps`,
+`pgrep` and `lsof` by absolute path, and `codex` only from `~/.local/bin`,
 `/opt/homebrew/bin` or `/usr/local/bin`, never from `PATH`. This holds
 only when the Codex workspace does not contain `~/.local/bin`, so do not
 start Codex in `~`.

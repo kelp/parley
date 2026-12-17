@@ -27,20 +27,21 @@ WRAPPER_TAG = re.compile(r'</?\s*cross-session-message', re.IGNORECASE)
 # Places where the Codex installer puts codex, outside any agent's workspace.
 # The installed copy, which the Codex rule names. Codex matches the rule on the exact program path.
 INSTALLED = str(Path.home() / '.local/bin/parley')
-SANDBOXED = ('parley: the sandbox blocked this send. In Codex, run parley as %s, with the message in single '
-             "quotes: the permission rule matches only that form. Write each ' in the message as \u2019, "
-             "not '\\'', because the rule does not match a command with '\\'' in it." % INSTALLED)
+ESCAPING = "use send --escaped TARGET 'message' for apostrophes, replacing % with %25 first and ' with %27"
+SANDBOXED = (f'parley: the sandbox blocked this send. The Codex rule requires {INSTALLED} and excludes '
+             f'quote splices, heredocs and pipes. Use single quotes and {ESCAPING}.')
 CODEX_HOMES = [str(Path.home() / '.local/bin/codex'), '/opt/homebrew/bin/codex', '/usr/local/bin/codex']
 UUID = re.compile(r'[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}')
 
 USAGE = """usage:
-  parley list                      show running sessions on the other side
-  parley send TARGET MESSAGE...    send a message (MESSAGE "-" reads stdin)
-  parley whoami                    show this session's reply address
+  parley list                                  show running sessions on the other side
+  parley send [--escaped] TARGET MESSAGE...    send a message (MESSAGE "-" reads stdin)
+  parley whoami                                show this session's reply address
 
 TARGET is claude:SESSION-ID, claude:NAME, codex:THREAD-ID or codex:NAME.
 A bare NAME means a session on the other side: a Codex thread from Claude,
-a Claude session from Codex. parley carries only Claude-Codex messages."""
+a Claude session from Codex. parley carries only Claude-Codex messages.
+With --escaped, encode % as %25 first, then apostrophes as %27."""
 
 
 class DiscoveryError(Exception):
@@ -64,9 +65,21 @@ def claude_sessions():
             meta = json.loads(Path(file).read_text())
         except (OSError, ValueError):
             continue
-        if isinstance(meta.get('pid'), int) and alive(meta['pid']):
+        if not isinstance(meta, dict):
+            continue
+        pid = meta.get('pid')
+        if type(pid) is not int or not 0 < pid <= 2**31 - 1:
+            continue
+        if not isinstance(meta.get('sessionId'), str) or not meta['sessionId']:
+            continue
+        if any(meta.get(field) is not None and not isinstance(meta[field], str)
+               for field in ('name', 'cwd', 'status', 'messagingSocketPath')):
+            continue
+        if not isinstance(meta.get('updatedAt'), (float, int)):
+            meta['updatedAt'] = 0
+        if alive(pid):
             rows.append(meta)
-    return sorted(rows, key=lambda m: m.get('updatedAt') or 0, reverse=True)
+    return sorted(rows, key=lambda m: m['updatedAt'], reverse=True)
 
 
 def codex_threads():
@@ -164,7 +177,7 @@ def find_claude(key):
     sessions = claude_sessions()
     if UUID.fullmatch(key):  # a full ID never falls back to names: the session may have exited
         return next((m for m in sessions if m.get('sessionId') == key), None)
-    for match in (lambda m: m.get('sessionId') == key or str(m.get('pid')) == key,
+    for match in (lambda m: m.get('sessionId') == key,
                   lambda m: m.get('name') == key,
                   lambda m: len(key) >= 8 and (m.get('sessionId') or '').startswith(key)):
         found = [m for m in sessions if match(m)]
@@ -175,17 +188,48 @@ def find_claude(key):
     return None
 
 
-def me():
-    """This session's reply address, claude:SESSION-ID or codex:THREAD-ID, or None for a plain shell.
+def nearest_agent(session):
+    """Both IDs can be inherited. Walk one process snapshot from our parent outward."""
+    try:
+        result = subprocess.run(['/bin/ps', '-axo', 'pid=,ppid=,comm='], capture_output=True,
+                                text=True, errors='replace', check=True)
+    except (OSError, subprocess.CalledProcessError) as error:
+        raise DiscoveryError(f'cannot determine sender identity with /bin/ps. The Codex rule covers '
+                             f'{INSTALLED} send and list. Nested whoami requires process access.') from error
+    claude_pid = os.environ.get('CLAUDE_PID')
+    if not claude_pid:
+        meta = find_claude(session)
+        if meta:
+            claude_pid = str(meta['pid'])
+    parents = {}
+    for line in result.stdout.splitlines():
+        fields = line.split(None, 2)
+        if len(fields) == 3:
+            pid, parent, command = fields
+            parents[pid] = (parent, os.path.basename(command))
+    pid = str(os.getppid())
+    while pid in parents:
+        parent, command = parents.pop(pid)
+        if pid == claude_pid or (not claude_pid and command == 'claude'):
+            return 'claude'
+        if command == 'codex':
+            return 'codex'
+        pid = parent
+    raise DiscoveryError('ambiguous sender identity: cannot identify the enclosing Claude or Codex process')
 
-    Only IDs go in an address, never names: a name can change hands, and the receiver runs the
-    reply command. Codex comes first: a Codex started from a Claude shell inherits CLAUDE_*."""
+
+def me():
+    """Use validated IDs for replies because a name can change hands before the reply arrives."""
     thread = os.environ.get('CODEX_THREAD_ID')
-    if thread is not None:
-        return 'codex:' + thread if UUID.fullmatch(thread) else None
     session = os.environ.get('CLAUDE_CODE_SESSION_ID')
-    if session is not None:
-        return 'claude:' + session if UUID.fullmatch(session) else None
+    if thread is not None:
+        if not UUID.fullmatch(thread):
+            return None
+        if session and UUID.fullmatch(session) and nearest_agent(session) == 'claude':
+            return 'claude:' + session
+        return 'codex:' + thread
+    if session and UUID.fullmatch(session):
+        return 'claude:' + session
     return None
 
 
@@ -209,13 +253,12 @@ def envelope(sender, body, to):
     rule does not match a heredoc."""
     if not sender:
         return '[parley message from a shell, with no reply address]\n%s' % body
-    # Codex's rule does not match a command with '\\'' in it, so a Codex receiver writes \u2019 instead.
     if to == 'codex':
-        cmd, quote = INSTALLED, "\u2019"
+        cmd, advice = INSTALLED, ESCAPING
     else:
-        cmd, quote = 'parley', "'\\''"
-    return ("[parley message from %s]\n%s\n[To reply, run: %s send %s '<your reply>' (in single quotes; write each ' as %s)]"
-            % (label(sender), body, cmd, sender, quote))
+        cmd, advice = 'parley', "write each ' as '\\''"
+    return ("[parley message from %s]\n%s\n[To reply, run: %s send %s '<your reply>' (in single quotes; %s)]"
+            % (label(sender), body, cmd, sender, advice))
 
 
 def send_claude(meta, sender, body):
@@ -225,10 +268,11 @@ def send_claude(meta, sender, body):
     token = None
     for key in glob.glob(str(CLAUDE_DIR / 'sessions' / ('%d.*.key' % meta['pid']))):
         try:
-            token = json.loads(Path(key).read_text()).get('peerToken')
+            record = json.loads(Path(key).read_text())
         except (OSError, ValueError):
             continue
-        if token:
+        if isinstance(record, dict) and isinstance(record.get('peerToken'), str) and record['peerToken']:
+            token = record['peerToken']
             break
     if not token:
         raise SystemExit('parley: no inbox token for Claude session %s' % meta['pid'])
@@ -257,9 +301,10 @@ def codex_bin():
     """The codex program to run, from a fixed install location only. The Codex rule runs parley outside the
     sandbox, and a PATH entry can be one a sandboxed agent writes (direnv's PATH_add node_modules/.bin)."""
     for path in CODEX_HOMES:
-        if os.access(path, os.X_OK):
+        if os.path.isfile(path) and os.access(path, os.X_OK):
             return path
-    raise SystemExit('parley: codex not found in %s' % ', '.join(CODEX_HOMES))
+    raise SystemExit('parley: codex not found in %s. Link your trusted Codex executable to ~/.local/bin/codex.'
+                     % ', '.join(CODEX_HOMES))
 
 
 def send_codex(thread, sender, body):
@@ -273,11 +318,17 @@ def send_codex(thread, sender, body):
 
 
 def send(args):
-    if len(args) < 2:
+    escaped = args[:1] == ['--escaped']
+    if escaped:
+        args = args[1:]
+    if len(args) < 2 or (len(args) > 2 and args[1] == '--escaped'):
         raise SystemExit(USAGE)
     target, body = args[0], ' '.join(args[1:])
     if body == '-':
         body = sys.stdin.read()
+    if escaped:
+        # Decode once so a literal %27 encoded as %2527 stays literal.
+        body = re.sub(r'%25|%27', lambda match: '%' if match[0] == '%25' else "'", body)
     if not body.strip():
         raise SystemExit('parley: empty message')
     sender = me()

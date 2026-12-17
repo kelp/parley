@@ -91,6 +91,46 @@ class Base(unittest.TestCase):
 
 
 class Identity(Base):
+    def test_missing_claude_pid_uses_session_metadata(self):
+        self.add_claude(10, CLAUDE_ID)
+        self.as_codex(THREAD)
+        os.environ['CLAUDE_CODE_SESSION_ID'] = CLAUDE_ID
+        tree = '10 20 /bin/node\n20 1 /bin/codex\n'
+        with mock.patch.object(os, 'getppid', return_value=10), \
+                mock.patch.object(parley.subprocess, 'run', return_value=mock.Mock(stdout=tree)):
+            self.assertEqual(parley.me(), 'claude:' + CLAUDE_ID)
+
+    def test_invalid_thread_id_does_not_advertise_inherited_claude_id(self):
+        self.as_claude(10, CLAUDE_ID)
+        self.as_codex('invalid')
+        self.assertIsNone(parley.me())
+
+    def test_nested_agents_use_the_nearest_ancestor(self):
+        self.as_claude(10, CLAUDE_ID)
+        self.as_codex(THREAD)
+        for tree, expected in [('30 10 /Application Support/Rex Server\n10 20 /bin/node\n20 1 /bin/codex\n', 'claude:' + CLAUDE_ID),
+                               ('30 20 /bin/zsh\n20 10 /bin/codex\n10 1 /bin/claude\n', 'codex:' + THREAD)]:
+            with mock.patch.object(os, 'getppid', return_value=30), \
+                    mock.patch.object(parley.subprocess, 'run', return_value=mock.Mock(stdout=tree, returncode=0)):
+                self.assertEqual(parley.me(), expected)
+
+    def test_blocked_process_lookup_names_the_installed_path(self):
+        self.as_claude(10, CLAUDE_ID)
+        self.as_codex(THREAD)
+        with mock.patch.object(parley.subprocess, 'run', side_effect=PermissionError()):
+            with self.assertRaises(SystemExit) as error:
+                self.run_main('list')
+        self.assertIn(parley.INSTALLED, str(error.exception))
+
+    def test_ambiguous_identity_stops_before_sending(self):
+        self.as_claude(10, CLAUDE_ID)
+        self.as_codex(THREAD)
+        with mock.patch.object(parley.subprocess, 'run', return_value=mock.Mock(stdout='', returncode=1)), \
+                mock.patch.object(parley, 'send_codex') as send:
+            with self.assertRaisesRegex(SystemExit, 'identity'):
+                self.run_main('send', 'codex:' + THREAD2, 'hi')
+            send.assert_not_called()
+
     def test_claude_reply_address_is_session_id_not_name(self):
         self.add_claude(10, CLAUDE_ID, name='parley-claude')
         self.as_claude(10, CLAUDE_ID)
@@ -121,17 +161,18 @@ class Envelope(Base):
         self.assertTrue(text.splitlines()[-1].startswith("[To reply, run: parley send codex:%s '" % THREAD))
 
     def test_codex_reply_line_avoids_quote_splicing(self):
-        # Codex's rule does not match a command with '\'' in it, so a Codex receiver writes no straight '.
         footer = parley.envelope('claude:' + CLAUDE_ID, 'hi', to='codex').splitlines()[-1]
         self.assertNotIn("'\\''", footer)
-        self.assertIn('’', footer)
+        self.assertIn('send --escaped TARGET', footer)
+        self.assertIn('%27', footer)
 
     def test_claude_reply_line_keeps_quote_splicing(self):
         footer = parley.envelope('codex:' + THREAD, 'hi', to='claude').splitlines()[-1]
         self.assertIn("'\\''", footer)
 
     def test_sandbox_message_names_the_quote_cause(self):
-        self.assertIn("'\\''", parley.SANDBOXED)
+        self.assertIn('quote splice', parley.SANDBOXED)
+        self.assertIn('send --escaped TARGET', parley.SANDBOXED)
 
     def test_no_reply_line_without_address(self):
         text = parley.envelope(None, 'hello', to='codex')
@@ -182,6 +223,25 @@ class Scope(Base):
 
 
 class Targets(Base):
+    def test_numeric_name_never_selects_a_pid(self):
+        self.add_claude(123, CLAUDE_ID, name='work')
+        self.assertIsNone(parley.find_claude('123'))
+        self.add_claude(456, OTHER_ID, name='123')
+        self.assertEqual(parley.find_claude('123')['sessionId'], OTHER_ID)
+
+    def test_bad_session_files_do_not_hide_valid_sessions(self):
+        self.add_claude(123, CLAUDE_ID, name='work')
+        for i, row in enumerate([None, [], {'pid': True}, {'pid': 2**64},
+                                 {'pid': 2, 'sessionId': 42}, {'pid': 3, 'sessionId': OTHER_ID, 'name': []}]):
+            (self.claude / 'sessions' / ('bad%d.json' % i)).write_text(json.dumps(row))
+        self.assertEqual([m['sessionId'] for m in parley.claude_sessions()], [CLAUDE_ID])
+
+    def test_malformed_inbox_record_reports_missing_token(self):
+        self.add_claude(123, CLAUDE_ID)
+        (self.claude / 'sessions/123.abc.key').write_text('null')
+        with self.assertRaisesRegex(SystemExit, 'no inbox token'):
+            self.run_main('send', 'claude:' + CLAUDE_ID, 'hi')
+
     def test_empty_target_refused(self):
         for target in ('claude:', 'codex:'):
             with self.assertRaises(SystemExit):
@@ -200,6 +260,25 @@ class Targets(Base):
 
 
 class Delivery(Base):
+    def test_misplaced_escape_flag_does_not_send(self):
+        self.as_codex(THREAD)
+        self.add_claude(10, CLAUDE_ID, name='peer')
+        with mock.patch.object(parley, 'send_claude') as send:
+            with self.assertRaisesRegex(SystemExit, 'usage'):
+                self.run_main('send', 'claude:peer', '--escaped', '%27hi%27')
+            send.assert_not_called()
+            self.run_main('send', 'claude:peer', '--escaped')
+            self.assertEqual(send.call_args.args[2], '--escaped')
+
+    def test_apostrophes_and_literal_percent_sequences(self):
+        self.as_codex(THREAD)
+        self.add_claude(10, CLAUDE_ID, name='peer')
+        with mock.patch.object(parley, 'send_claude') as send:
+            self.run_main('send', '--escaped', 'claude:peer', 'print(%27%2527%27) 100%25 ’')
+            self.assertEqual(send.call_args.args[2], "print('%27') 100% ’")
+            self.run_main('send', 'claude:peer', '%27 %25')
+            self.assertEqual(send.call_args.args[2], '%27 %25')
+
     def test_claude_message_body_cannot_close_the_wrapper(self):
         sock = self.add_claude(11, OTHER_ID, name='peer', token='secret')
         self.as_codex(THREAD)
