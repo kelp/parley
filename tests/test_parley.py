@@ -20,6 +20,7 @@ assert spec
 parley = importlib.util.module_from_spec(spec)
 loader.exec_module(parley)
 
+USE_REAL_REX = os.environ.get('PARLEY_TEST_REX') == '1'
 REAL_RUNNING_CODEX = parley.running_codex
 CLAUDE_ID = '945f1d27-0000-4000-8000-000000000001'
 OTHER_ID = '945f1d27-0000-4000-8000-000000000002'
@@ -88,6 +89,354 @@ class Base(unittest.TestCase):
         with contextlib.redirect_stdout(out):
             parley.main(list(argv))
         return out.getvalue()
+
+
+class Channels(Base):
+    def setUp(self):
+        super().setUp()
+        patch = mock.patch.object(parley, 'CHANNEL_DIR', self.root / '.parley')
+        patch.start()
+        self.addCleanup(patch.stop)
+        self.as_codex(THREAD)
+        self.run_main('join', 'auth')
+
+    def test_late_join_history_and_independent_cursors(self):
+        self.run_main('post', 'auth', 'first')
+        self.run_main('join', 'ui')
+        self.run_main('post', 'ui', 'unrelated')
+        self.as_codex(THREAD2)
+        self.run_main('join', 'auth')
+        self.assertIn('first', self.run_main('read', 'auth', '--unread'))
+        self.run_main('post', 'auth', 'second')
+        self.run_main('join', 'auth')
+        self.assertEqual('', self.run_main('read', 'auth', '--unread'))
+        self.as_codex(THREAD)
+        self.assertIn('second', self.run_main('read', 'auth', '--unread'))
+        history = self.run_main('read', 'auth')
+        self.assertLess(history.index('first'), history.index('second'))
+        self.assertNotIn('unrelated', history)
+        self.assertEqual('', self.run_main('read', 'auth', '--unread'))
+
+    def test_membership_and_validation(self):
+        for args in [('join', '../escape'), ('post', 'auth', ' '), ('read', 'auth', '--oops'),
+                     ('mention', 'auth', 'codex:' + THREAD, 'self'),
+                     ('mention', 'auth', 'codex:' + THREAD2, 'absent'),
+                     ('mention', 'auth', 'claude:name', 'invalid')]:
+            with self.assertRaises(SystemExit):
+                self.run_main(*args)
+        self.assertEqual('', self.run_main('read', 'auth'))
+        self.run_main('leave', 'auth')
+        for cmd in ('read', 'members', 'post'):
+            with self.assertRaisesRegex(SystemExit, 'join'):
+                self.run_main(cmd, 'auth', *(['x'] if cmd == 'post' else []))
+        os.environ.clear()
+        with self.assertRaisesRegex(SystemExit, 'session'):
+            self.run_main('join', 'auth')
+
+    def test_same_provider_mention_only_queues_notice(self):
+        self.as_codex(THREAD2)
+        self.run_main('join', 'auth')
+        self.assertIn('codex:' + THREAD, self.run_main('members', 'auth'))
+        with mock.patch.object(parley, 'codex_bin', return_value='/codex'), mock.patch.object(
+                parley.subprocess, 'run', return_value=mock.Mock(returncode=0)) as run:
+            self.run_main('post', 'auth', '@codex:' + THREAD)
+            run.assert_not_called()
+            self.run_main('mention', 'auth', 'codex:' + THREAD, 'question')
+            run.assert_called_once()
+            argv = run.call_args.args[0]
+            self.assertEqual(argv[3], THREAD)
+            self.assertIn('parley mention in auth #2', argv[-1])
+            self.assertNotIn('question', argv[-1])
+            self.assertNotIn('To reply', argv[-1])
+        self.assertIn('@codex:' + THREAD + ' "question"', self.run_main('read', 'auth'))
+
+    def test_claude_inbox_gets_notice_without_reply_instruction(self):
+        inbox = Inbox(self.add_claude(123, CLAUDE_ID))
+        with mock.patch.object(parley, 'me', return_value='claude:' + CLAUDE_ID):
+            self.run_main('join', 'auth')
+        self.run_main('mention', 'auth', 'claude:' + CLAUDE_ID, 'review this')
+        _, message = inbox.messages()
+        content = message['message']['content']
+        self.assertIn('parley mention in auth #1 from codex:' + THREAD, content)
+        self.assertNotIn('review this', content)
+        self.assertNotIn('To reply', content)
+
+    def test_offline_mention_remains_readable(self):
+        os.environ.clear()
+        self.as_claude(123, CLAUDE_ID)
+        self.run_main('join', 'auth')
+        os.environ.clear()
+        self.as_codex(THREAD)
+        with self.assertRaisesRegex(SystemExit, 'saved.*notification failed'):
+            self.run_main('mention', 'auth', 'claude:' + CLAUDE_ID, 'check this')
+        os.environ.clear()
+        self.as_claude(123, CLAUDE_ID)
+        self.assertIn('check this', self.run_main('read', 'auth', '--unread'))
+
+    def test_concurrent_cli_posts(self):
+        import subprocess
+        import sys
+        from concurrent.futures import ThreadPoolExecutor
+
+        def post(i):
+            return subprocess.check_output([sys.executable, str(ROOT / 'parley'), 'post', 'auth', str(i)],
+                                           env=dict(os.environ, HOME=str(self.root)))
+
+        with ThreadPoolExecutor(4) as pool:
+            self.assertEqual(len(set(pool.map(post, range(12)))), 12)
+        self.assertEqual(len(self.run_main('read', 'auth').splitlines()), 12)
+
+
+class PaletteTests(unittest.TestCase):
+    @unittest.skipUnless(shutil.which('lua'), 'optional standalone Lua interpreter')
+    def test_actions_and_event_handlers(self):
+        import subprocess
+        subprocess.run(['lua', 'tests/rex_actions.lua'], cwd=ROOT, check=True)
+
+
+class RexIntegration(Base):
+    def setUp(self):
+        super().setUp()
+        self.patch = mock.patch.object(parley, 'CHANNEL_DIR', self.root / '.parley')
+        self.patch.start()
+        self.addCleanup(self.patch.stop)
+        self.as_codex(THREAD)
+        self.block = 'block:' + OTHER_ID
+        os.environ['REX_BLOCK'] = self.block
+
+    def test_role_resolution_registration_and_leave(self):
+        self.run_main('join', 'auth', '--role', 'review')
+        self.assertIn(self.block, self.run_main('agents'))
+        self.as_codex(THREAD2)
+        self.run_main('join', 'auth', '--role', 'review')
+        with self.assertRaisesRegex(SystemExit, 'ambiguous'):
+            self.run_main('mention', 'auth', 'review', 'ambiguous')
+        self.run_main('join', 'auth', '--role', 'backend')
+        with mock.patch.object(parley, 'send_codex') as send:
+            self.run_main('mention', 'auth', 'review', 'ready')
+            self.assertEqual(send.call_args.args[0], THREAD)
+        self.run_main('leave', 'auth')
+        self.assertNotIn(THREAD2, self.run_main('agents'))
+        self.as_codex(THREAD)
+        self.assertNotIn('ambiguous', self.run_main('read', 'auth'))
+
+    def test_fallback_requires_opt_in_and_dedicated_verified_process(self):
+        self.running = [dict(pid=18, thread=THREAD)]
+        self.run_main('join', 'auth')
+        self.as_codex(THREAD2)
+        os.environ.pop('REX_BLOCK')
+        self.run_main('join', 'auth')
+        with mock.patch.object(parley, 'send_codex', side_effect=SystemExit('offline')), \
+                mock.patch.object(parley, 'rex') as inspect, mock.patch.object(parley.subprocess, 'run') as send:
+            def mention():
+                self.run_main('mention', 'auth', 'codex:' + THREAD, 'private body')
+            with self.assertRaisesRegex(SystemExit, 'saved'):
+                mention()
+            inspect.assert_not_called()
+            self.as_codex(THREAD)
+            os.environ['REX_BLOCK'] = self.block
+            self.run_main('join', 'auth', '--rex')
+            self.as_codex(THREAD2)
+            os.environ.pop('REX_BLOCK')
+            for child, pid, name in [(11, 18, 'codex'), (18, 19, 'codex'), (18, 18, 'sh')]:
+                inspect.return_value = dict(child=dict(pid=child), foreground=dict(pid=pid, name=name))
+                with self.assertRaisesRegex(SystemExit, 'cannot verify'):
+                    mention()
+            send.assert_not_called()
+            inspect.return_value = dict(child=dict(pid=18), foreground=dict(pid=18, name='codex'))
+            mention()
+            self.assertEqual(send.call_args.args[0][1:5], ['send', '--submit', '-b', self.block])
+            self.assertNotIn('private body', send.call_args.args[0][-1])
+
+    def test_spawn_resolves_host_and_passes_literal_arguments(self):
+        hosts = {'hosts': [{'host': {'label': 'one.example'}}]}
+        created = dict(session_id='session:test', initial_windows=[dict(block_ids=[self.block])])
+        with mock.patch.object(parley, 'rex', side_effect=[hosts, created]) as rex, \
+                mock.patch.object(parley, 'rpc', return_value=['local', 'one.example']):
+            result = self.run_main('spawn', '--host', 'one', 'codex', '--join', 'auth',
+                                   '--role', 'tests', '--cwd', '/src/with spaces')
+            self.assertIn(self.block, result)
+            args = rex.call_args.args
+            self.assertEqual(args[:3], ('-S', 'one.example', 'new'))
+            self.assertIn('/src/with spaces', args)
+            self.assertEqual(args[-2], 'codex')
+            self.assertIn('--shared join auth --role tests', args[-1])
+
+    def test_ambiguous_host_and_missing_bridge_peer_never_spawn(self):
+        hosts = {'hosts': [{'host': {'label': 'one.' + suffix}} for suffix in ['a', 'b']]}
+        with mock.patch.object(parley, 'rex', return_value=hosts) as rex, \
+                mock.patch.object(parley, 'rpc', return_value=['local']):
+            for label in ('one', 'one.a', 'missing'):
+                with self.assertRaises(SystemExit):
+                    self.run_main('spawn', '--host', label, 'claude', '--join', 'auth')
+            self.assertTrue(all(call.args == ('hosts', '--json') for call in rex.call_args_list))
+
+    def test_rpc_rejects_untrusted_operations_and_invalid_notices(self):
+        request = dict(sender='codex:' + THREAD, args=['auth'], cwd='/', block='')
+        for cmd in ('spawn', 'send', 'bridge', 'listen', 'hosts'):
+            with self.assertRaises(ValueError):
+                parley.serve_request('peer', dict(request, command=cmd), {})
+        with mock.patch.object(parley, 'deliver') as deliver:
+            with self.assertRaises(ValueError):
+                parley.receive_notice(dict(channel='auth\nextra', number=1, sender='peer/codex:' + THREAD,
+                                                target='claude:' + CLAUDE_ID, block=''))
+            deliver.assert_not_called()
+
+    def test_palette_has_independent_identity_and_unread_position(self):
+        self.run_main('join', 'auth', '--role', 'developer')
+        self.run_main('palette', 'join', 'auth')
+        rows = json.loads(self.run_main('palette', 'agents'))
+        self.assertEqual([row['role'] for row in rows], ['developer'])
+        with mock.patch.object(parley, 'send_codex') as send:
+            self.run_main('palette', 'mention', 'auth', 'developer', 'hello')
+            self.assertEqual(send.call_args.args[:2], (THREAD, 'user:rex'))
+        self.assertIn('hello', self.run_main('palette', 'read', 'auth'))
+        self.assertIn('hello', self.run_main('read', 'auth', '--unread'))
+        self.run_main('palette', 'leave', 'auth')
+        with self.assertRaisesRegex(SystemExit, 'join'):
+            self.run_main('palette', 'read', 'auth')
+
+    def test_close_removes_role_and_fallback_only_on_originating_host(self):
+        self.run_main('join', 'auth', '--role', 'developer', '--rex')
+        for host in ('peer', 'local'):
+            parley.serve_request(host, dict(command='join', sender='codex:' + THREAD, cwd='/',
+                                            block=self.block, args=['auth', '--role', 'developer']), [])
+        parley.serve_request('peer', dict(command='_closed', block=self.block), [])
+        self.assertEqual([row['address'] for row in parley.show_agents(True, True)],
+                         ['local/codex:' + THREAD])
+        self.assertIn(THREAD, self.run_main('agents'))
+        self.run_main('_closed', self.block)
+        self.assertEqual('', self.run_main('agents'))
+        self.assertIn(THREAD, self.run_main('members', 'auth'))
+        with self.assertRaises(ValueError):
+            parley.close_block('')
+
+    def test_remote_failure_is_reported_without_retry(self):
+        with mock.patch.object(parley, 'rex', return_value={'ok': False, 'output': 'peer offline'}) as rex:
+            with self.assertRaisesRegex(SystemExit, 'saved.*peer offline'):
+                parley.notify_member('auth', 3, 'local/user:rex', 'peer/codex:' + THREAD, '', {'peer': 'session:' + THREAD})
+            rex.assert_called_once()
+            self.assertEqual(rex.call_args.args[:3], ('-S', 'peer', 'do'))
+            self.assertNotIn(THREAD, rex.call_args.args[3])
+
+    def start_service(self, home, *args):
+        import signal
+        import subprocess
+        import sys
+        import time
+        proc = subprocess.Popen([sys.executable, str(ROOT / 'parley'), *args],
+                                env={'HOME': str(home), 'PEER': str(self.peer)},
+                                stdout=subprocess.DEVNULL)
+
+        def stop():
+            if proc.poll() is None:
+                proc.send_signal(signal.SIGINT)
+                proc.wait(timeout=5)
+        self.addCleanup(stop)
+        path = (self.peer if len(args) > 1 else home) / '.parley/shared.sock'
+        for _ in range(200):
+            if path.exists():
+                return stop
+            if proc.poll() is not None:
+                break
+            time.sleep(.025)
+        self.fail('service failed to start')
+
+    def real_forward(self):
+        # Use an isolated Rex instance. Translate just the host and peer home.
+        import subprocess
+        import time
+        endpoint = 'unix://' + str(self.root / 'rex.sock')
+        config = self.root / 'empty.lua'
+        config.touch()
+        env = {'HOME': str(self.root), 'PATH': '/usr/bin:/bin'}
+        server = subprocess.Popen([parley.REX, 'server', 'run', '--listen', endpoint,
+                                   '--restore=false', '--state-dir', str(self.root / 'state'),
+                                   '--config', str(config)], env=env, stderr=subprocess.DEVNULL)
+        self.addCleanup(server.wait, timeout=10)
+        self.addCleanup(server.terminate)
+        for _ in range(100):
+            if (self.root / 'rex.sock').exists():
+                break
+            time.sleep(.05)
+        subprocess.run([parley.REX, '-S', endpoint, '--autostart=false', 'new', 'temporary',
+                        '--json', '--shell=none', '--', '/bin/sleep', '30'],
+                       env=env, check=True, stdout=subprocess.DEVNULL)
+        return f"""argv = [{parley.REX!r}, '-S', {endpoint!r}] + [
+    arg.replace('~/', os.environ['PEER'] + '/')
+    for arg in sys.argv[3:]]
+if argv[3] == 'do':
+    from pathlib import Path
+    source = Path(argv[4]).read_text()
+    assert '$HOME/.local/bin/parley' in source
+    argv[4] = os.environ['PEER'] + '/test.lua'
+    Path(argv[4]).write_text(source.replace('$HOME/.local/bin/parley', os.environ['PEER'] + '/receiver'))
+os.execv(argv[0], argv)
+"""
+
+    def test_bridge_two_homes_bidirectional_notifications_and_restart(self):
+        # The Rex stand-in maps the two Unix socket paths like a loopback tunnel.
+        # All Parley server/client processes, sockets and SQLite operations are real.
+        import sys
+        self.peer = self.root / 'peer'
+        for home in (self.root, self.peer):
+            (home / '.local/bin').mkdir(parents=True)
+            (home / '.parley').mkdir(exist_ok=True)
+            codex = home / '.local/bin/codex'
+            codex.write_text('#!/bin/sh\nprintf "%s" "$*" > "$HOME/notice"\n')
+            codex.chmod(0o700)
+        receiver = self.peer / 'receiver'
+        receiver.write_text(f'#!/bin/sh\nexport HOME="{self.peer}"\nexec "{sys.executable}" "{ROOT / "parley"}" "$@"\n')
+        receiver.chmod(0o700)
+        rex = self.root / '.local/bin/rex'
+        header = '#!' + sys.executable + '\n' + """import os, signal, sys
+if sys.argv[1:] == ['hosts', '--json']:
+    print('{"hosts":[{"host":{"label":"worker.example"}}]}')
+    sys.exit()
+"""
+        forward = """
+if sys.argv[3] == 'ls':
+    print('session:01a2202d-9ac3-7320-964b-a429563e4815')
+    sys.exit()
+if sys.argv[3] == 'do':
+    import json, subprocess
+    payload = json.loads(sys.argv[sys.argv.index('--args') + 1])['notice']
+    result = subprocess.run([os.environ['PEER'] + '/receiver', '_notify', payload], capture_output=True)
+    print(json.dumps(dict(ok=result.returncode == 0, output=result.stderr.decode())))
+    sys.exit()
+_, flag, host, forward, new, session_flag, session, reverse, incoming = sys.argv
+assert (flag, host, forward, new, reverse) == ('-S','worker.example','forward','new','-R')
+src, dst = incoming.replace('~/', os.environ['PEER'] + '/').split(':')
+signal.signal(signal.SIGTERM, lambda *_: sys.exit())
+try:
+    os.symlink(dst, src)
+    signal.pause()
+finally:
+    os.unlink(src)
+"""
+        rex.write_text(header + (self.real_forward() if USE_REAL_REX else forward))
+        rex.chmod(0o700)
+        stop = self.start_service(self.root, 'bridge', 'worker')
+        self.run_main('join', 'auth')
+        self.run_main('post', 'auth', 'local only')
+        self.run_main('--shared', 'join', 'auth', '--role', 'lead')
+        with mock.patch.object(parley, 'CHANNEL_DIR', self.peer / '.parley'):
+            self.as_codex(THREAD2)
+            self.run_main('--shared', 'join', 'auth', '--role', 'worker')
+            self.assertEqual(self.run_main('--shared', 'read', 'auth'), '')
+            self.run_main('--shared', 'mention', 'auth', 'lead', 'ready')
+        self.assertIn('--shared read auth', (self.root / 'notice').read_text())
+        self.as_codex(THREAD)
+        self.assertIn('worker.example/codex:' + THREAD2, self.run_main('agents', '--all-hosts'))
+        self.assertIn('ready', self.run_main('--shared', 'read', 'auth', '--unread'))
+        self.run_main('--shared', 'mention', 'auth', 'worker', 'ok')
+        self.assertIn(THREAD2, (self.peer / 'notice').read_text())
+        stop()
+        self.start_service(self.root, 'bridge')
+        self.assertEqual('', self.run_main('--shared', 'read', 'auth', '--unread'))
+        with self.assertRaisesRegex(SystemExit, 'saved.*disconnected'):
+            self.run_main('--shared', 'mention', 'auth', 'worker', 'come back')
+        self.assertIn('come back', self.run_main('--shared', 'read', 'auth'))
 
 
 class Identity(Base):

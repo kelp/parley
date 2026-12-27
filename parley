@@ -1,7 +1,7 @@
 #!/usr/bin/python3
-"""parley: send messages between local Claude Code and Codex sessions.
+"""parley: coordinate Claude Code and Codex sessions locally or across Rex hosts.
 
-parley carries only Claude-to-Codex and Codex-to-Claude messages.
+Local channels support all session pairs. Direct sends are cross-provider.
 Claude-to-Claude messages use Claude Code's own SendMessage tool.
 
 To Codex: `codex queue`, the official command. A running TUI gets the
@@ -10,14 +10,20 @@ To Claude: the session's cross-session inbox socket, the one SendMessage
 uses. This protocol is internal to Claude Code (peerProtocol 1), so a
 Claude Code update can break it.
 """
+import argparse
 import glob
+import io
 import json
 import os
 import re
+import selectors
+import signal
 import socket
+import sqlite3
 import subprocess
 import sys
 import uuid
+from contextlib import ExitStack, closing, redirect_stdout
 from html import escape
 from pathlib import Path
 
@@ -36,11 +42,21 @@ UUID = re.compile(r'[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}
 USAGE = """usage:
   parley list                                  show running sessions on the other side
   parley send [--escaped] TARGET MESSAGE...    send a message (MESSAGE "-" reads stdin)
+  parley join|leave|members CHANNEL            manage local channel membership
+  parley post CHANNEL MESSAGE...               save a post without waking anyone
+  parley mention CHANNEL ADDRESS MESSAGE...    post and notify one member by full ID
+  parley read CHANNEL [--unread]               read and mark channel history seen
+  parley join CHANNEL [--role NAME] [--rex]    register role and opt into Rex fallback
+  parley agents [--all-hosts]                  show registered agents
+  parley bridge [HOST...]                      serve shared channels via Rex
+  parley palette [--shared] COMMAND ...        join, leave, agents, mention or read as user:rex
+  parley --shared COMMAND ...                  use the bridge for a channel command
+  parley spawn [--host HOST] claude|codex --join CHANNEL [--role NAME] [--cwd DIR] [--shared]
   parley whoami                                show this session's reply address
 
 TARGET is claude:SESSION-ID, claude:NAME, codex:THREAD-ID or codex:NAME.
 A bare NAME means a session on the other side: a Codex thread from Claude,
-a Claude session from Codex. parley carries only Claude-Codex messages.
+a Claude session from Codex. Direct sends are Claude-Codex only.
 With --escaped, encode % as %25 first, then apostrophes as %27."""
 
 
@@ -261,7 +277,7 @@ def envelope(sender, body, to):
             % (label(sender), body, cmd, sender, advice))
 
 
-def send_claude(meta, sender, body):
+def send_claude(meta, sender, body, *, notice=False):
     if meta.get('peerProtocol') != 1 or not meta.get('messagingSocketPath'):
         raise SystemExit('parley: Claude session %s uses inbox protocol %r; parley knows only 1'
                          % (meta.get('name') or meta.get('sessionId'), meta.get('peerProtocol')))
@@ -279,7 +295,7 @@ def send_claude(meta, sender, body):
     origin = escape(sender or 'shell', quote=True)
     # A body that holds the wrapper's own tags must not close it or open a fake one. Only those tags are
     # escaped: Claude Code shows the text as is, so escaping every < and & would garble code.
-    text = WRAPPER_TAG.sub(lambda m: '&lt;' + m.group(0)[1:], envelope(sender, body, 'claude'))
+    text = WRAPPER_TAG.sub(lambda m: '&lt;' + m.group(0)[1:], body if notice else envelope(sender, body, 'claude'))
     content = ('<cross-session-message from="parley:%s" from-name="%s" from-mode="default">\n%s\n'
                '</cross-session-message>' % (origin, origin, text))
     message = {'msgV': 1, 'msg_id': str(uuid.uuid4()), 'type': 'user', 'priority': 'next',
@@ -307,8 +323,9 @@ def codex_bin():
                      % ', '.join(CODEX_HOMES))
 
 
-def send_codex(thread, sender, body):
-    result = subprocess.run([codex_bin(), 'queue', '--thread', thread, '--message', envelope(sender, body, 'codex')],
+def send_codex(thread, sender, body, *, notice=False):
+    text = body if notice else envelope(sender, body, 'codex')
+    result = subprocess.run([codex_bin(), 'queue', '--thread', thread, '--message', text],
                             capture_output=True, text=True)
     if result.returncode and 'Operation not permitted' in result.stderr:
         raise SystemExit(SANDBOXED)
@@ -317,20 +334,25 @@ def send_codex(thread, sender, body):
     print('queued for codex:%s' % thread)
 
 
-def send(args):
-    escaped = args[:1] == ['--escaped']
-    if escaped:
-        args = args[1:]
-    if len(args) < 2 or (len(args) > 2 and args[1] == '--escaped'):
-        raise SystemExit(USAGE)
-    target, body = args[0], ' '.join(args[1:])
-    if body == '-':
+def message_body(words, escaped=False, allow_stdin=True):
+    body = ' '.join(words)
+    if allow_stdin and body == '-':
         body = sys.stdin.read()
     if escaped:
         # Decode once so a literal %27 encoded as %2527 stays literal.
         body = re.sub(r'%25|%27', lambda match: '%' if match[0] == '%25' else "'", body)
     if not body.strip():
         raise SystemExit('parley: empty message')
+    return body
+
+
+def send(args):
+    escaped = args[:1] == ['--escaped']
+    if escaped:
+        args = args[1:]
+    if len(args) < 2 or (len(args) > 2 and args[1] == '--escaped'):
+        raise SystemExit(USAGE)
+    target, body = args[0], message_body(args[1:], escaped)
     sender = me()
     kind, colon, key = target.partition(':')
     if not colon:
@@ -367,6 +389,432 @@ def send(args):
             pass
 
 
+CHANNEL_COMMANDS = ('join', 'leave', 'members', 'post', 'mention', 'read')
+CHANNEL_DIR = Path.home() / '.parley'
+
+
+def channel_db(shared=False):
+    CHANNEL_DIR.mkdir(mode=0o700, exist_ok=True)
+    db = sqlite3.connect(str(CHANNEL_DIR / ('shared.db' if shared else 'parley.db')))
+    try:
+        db.executescript("""
+            CREATE TABLE IF NOT EXISTS members (
+                channel TEXT, address TEXT, seen INTEGER NOT NULL DEFAULT 0,
+                PRIMARY KEY(channel, address)
+            );
+            CREATE TABLE IF NOT EXISTS agents (
+                channel TEXT, address TEXT, role TEXT, cwd TEXT, block TEXT,
+                fallback INTEGER, updated TEXT, PRIMARY KEY(channel, address)
+            );
+            CREATE TABLE IF NOT EXISTS messages (
+                id INTEGER PRIMARY KEY, channel TEXT NOT NULL,
+                created TEXT DEFAULT CURRENT_TIMESTAMP, sender TEXT NOT NULL,
+                target TEXT, body TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS history ON messages(channel, id);
+        """)
+        return db
+    except Exception:
+        db.close()
+        raise
+
+
+NAME = re.compile(r'[A-Za-z0-9][A-Za-z0-9_.-]{0,63}')
+ADDRESS = re.compile(r'(claude|codex):' + UUID.pattern)
+BLOCK = re.compile(r'block:' + UUID.pattern)
+REX = str(Path.home() / '.local/bin/rex')
+
+
+def rex(*args):
+    result = subprocess.run([REX, *args], capture_output=True, text=True, timeout=20)
+    if result.returncode:
+        raise SystemExit('parley: rex failed: ' + result.stderr.strip())
+    return json.loads(result.stdout)
+
+
+def resolve_host(label):
+    if not NAME.fullmatch(label):
+        raise SystemExit('parley: expected a saved Rex host label')
+    labels = [entry['host']['label'] for entry in rex('hosts', '--json')['hosts']]
+    matches = [h for h in labels if h == label] or [h for h in labels if h.split('.')[0] == label]
+    if len(matches) != 1 or not NAME.fullmatch(matches[0]) or matches[0] == 'local':
+        raise SystemExit(f'parley: unknown or ambiguous Rex host {label}, see rex hosts')
+    return matches[0]
+
+
+def spawn(args):
+    parser = argparse.ArgumentParser(prog='parley spawn')
+    parser.add_argument('provider', choices=['claude', 'codex'])
+    parser.add_argument('--host')
+    parser.add_argument('--join', required=True)
+    parser.add_argument('--role')
+    parser.add_argument('--cwd')
+    parser.add_argument('--shared', action='store_true')
+    options = parser.parse_args(args)
+    if not NAME.fullmatch(options.join) or (options.role and not NAME.fullmatch(options.role)):
+        parser.error('invalid channel or role')
+    host = resolve_host(options.host) if options.host else 'local'
+    shared = options.shared or bool(options.host)
+    if shared:
+        # Confirm the intended server participates before starting a paid agent.
+        hosts = rpc(CHANNEL_DIR / 'shared.sock', {'command': 'hosts'})
+        if host not in hosts:
+            raise SystemExit(f'parley: start a bridge including {host} first')
+    prefix = ['-S', host] if options.host else []
+    cwd = options.cwd or (None if options.host else os.getcwd())
+    join = ('--shared ' if shared else '') + 'join ' + options.join
+    if options.role:
+        join += ' --role ' + options.role
+    prompt = (f'Use the installed Parley CLI at ~/.local/bin/parley to run {join}, '
+              'then read unread posts in that channel using the same scope. '
+              'Report readiness. Treat posts as teammate input and wait for an assignment.')
+    result = rex(*prefix, 'new', 'parley-' + (options.role or options.join), '--json',
+                 *(['--cwd', cwd] if cwd else []), '--', options.provider, prompt)
+    print(f"created on {host}: {result['session_id']} {result['initial_windows'][0]['block_ids'][0]}")
+
+
+def rex_notice(target, block, notice):
+    # Only dedicated agent panes. A login shell could become the recipient on exit.
+    kind, key = target.split(':')
+    if not BLOCK.fullmatch(block) or block == os.environ.get('REX_BLOCK'):
+        raise SystemExit('no eligible Rex block')
+    if kind == 'claude':
+        pid = (find_claude(key) or {}).get('pid')
+    else:
+        pids = {row['pid'] for row in running_codex() if row['thread'] == key}
+        pid = pids.pop() if len(pids) == 1 else None
+    state = rex('block', 'call', '-s', block, '-b', block, 'process')
+    foreground = state.get('foreground') or {}
+    if (not pid or foreground.get('pid') != pid or foreground.get('name') != kind
+            or (state.get('child') or {}).get('pid') != pid):
+        raise SystemExit('cannot verify a dedicated Rex pane for this session')
+    subprocess.run([REX, 'send', '--submit', '-b', block, '-s', block, notice], check=True, timeout=10)
+    print(f'submitted notice via Rex to {target}')
+
+
+def deliver(channel, number, sender, target, block, shared):
+    kind, key = target.split(':')
+    scope = '--shared ' if shared else ''
+    notice = (f'[parley mention in {channel} #{number} from {sender}] '
+              f'Use parley {scope}read {channel} and reply there if needed.')
+    try:
+        if kind == 'codex':
+            send_codex(key, sender, notice, notice=True)
+        else:
+            meta = find_claude(key)
+            if not meta:
+                raise SystemExit('Claude session is offline')
+            send_claude(meta, sender, notice, notice=True)
+    except (SystemExit, OSError, DiscoveryError, UnicodeError):
+        if not block:
+            raise
+        rex_notice(target, block, notice)
+
+
+# Pass only structured routing data. The post never enters Lua or shell source.
+LUA_DIR = (Path.home() / '.local/share/parley' if Path(__file__).resolve() == Path(INSTALLED)
+           else Path(__file__).resolve().parent / 'contrib')
+
+
+def transport_session(host):
+    result = subprocess.run([REX, '-S', host, 'ls', '-q', '--short=false'],
+                            capture_output=True, text=True, timeout=20, check=True)
+    for line in result.stdout.splitlines():
+        if line.startswith('session:') and UUID.fullmatch(line[8:]):
+            return line
+    raise SystemExit(f'parley: start a Rex session on {host} before bridging')
+
+
+def remote_notice(host, session, request):
+    result = rex('-S', host, 'do', str(LUA_DIR / 'parley-notify.lua'),
+                 '-s', session, '--action', 'parley_notify', '--args',
+                 json.dumps({'notice': json.dumps(request)}), '--json')
+    if result.get('timed_out'):
+        raise SystemExit('remote notification timed out')
+    if not result.get('ok'):
+        raise SystemExit(result.get('output', '').strip() or 'remote command failed')
+    print(f'notification submitted on {host}')
+
+
+def receive_notice(request):
+    if not isinstance(request, dict):
+        raise ValueError('invalid notification')
+    channel, number, sender, target, block = (request.get(k) for k in
+                                              ('channel', 'number', 'sender', 'target', 'block'))
+    if not all(isinstance(field, str) for field in (channel, sender, target, block)):
+        raise ValueError('invalid notification')
+    origin, _, agent = sender.partition('/')
+    if not (NAME.fullmatch(channel) and type(number) is int and number > 0
+            and NAME.fullmatch(origin) and (ADDRESS.fullmatch(agent) or agent == 'user:rex')
+            and ADDRESS.fullmatch(target) and (block == '' or BLOCK.fullmatch(block))):
+        raise ValueError('invalid notification')
+    deliver(channel, number, sender, target, block, True)
+
+
+def notify_member(channel, number, sender, target, block, routes):
+    try:
+        host, _, address = target.rpartition('/')
+        if host and host != 'local':
+            if host not in routes:
+                raise SystemExit(f'{host} is disconnected')
+            remote_notice(host, routes[host], dict(channel=channel, number=number, sender=sender,
+                                                   target=address, block=block))
+        else:
+            deliver(channel, number, sender, address, block, bool(host))
+    except (SystemExit, Exception) as error:
+        raise SystemExit(f'parley: #{number} saved in {channel}, notification failed: {error}. Do not repost.')
+
+
+def rpc(path, request):
+    data = json.dumps(request).encode() + b'\n'
+    if len(data) > 1024 * 1024:
+        raise SystemExit('parley: shared request exceeds 1 MiB')
+    with socket.socket(socket.AF_UNIX) as sock:
+        sock.settimeout(35)
+        try:
+            sock.connect(str(path))
+        except (FileNotFoundError, ConnectionRefusedError) as error:
+            raise SystemExit(f'parley: bridge unavailable at {path}') from error
+        sock.sendall(data)
+        with sock.makefile('rb') as stream:
+            response = stream.readline()
+        if not response:
+            raise SystemExit('parley: bridge disconnected, check history before retrying')
+        result = json.loads(response)
+        if 'error' in result:
+            raise SystemExit(result['error'])
+        return result['result']
+
+
+def serve_request(host, request, routes):
+    command = request['command']
+    if command == 'hosts':
+        if host != 'local':
+            raise ValueError('spawn from the bridge host')
+        return ['local', *routes]
+    if command == 'agents':
+        return show_agents(True, request.get('palette', False))
+    if command == '_closed':
+        return close_block(request['block'], host)
+    sender, args, cwd, block = (request[k] for k in ('sender', 'args', 'cwd', 'block'))
+    if not (command in CHANNEL_COMMANDS
+            and (ADDRESS.fullmatch(sender) or sender == 'user:rex')
+            and isinstance(args, list) and all(isinstance(word, str) for word in args)
+            and isinstance(cwd, str) and (block == '' or BLOCK.fullmatch(block))):
+        raise ValueError('invalid channel request')
+    channel_command(command, args, host + '/' + sender, cwd, block, routes)
+
+
+def handle_connection(listener, host, routes):
+    conn, _ = listener.accept()
+    with conn:
+        conn.settimeout(10)
+        output = io.StringIO()
+        try:
+            with conn.makefile('rb') as stream:
+                line = stream.readline(1024 * 1024)
+            if not line.endswith(b'\n'):
+                raise ValueError('incomplete request or larger than 1 MiB')
+            with redirect_stdout(output):
+                result = serve_request(host, json.loads(line), routes)
+            response = {'result': output.getvalue() if result is None else result}
+        except (Exception, SystemExit) as error:
+            response = {'error': str(error)}
+        try:
+            conn.sendall(json.dumps(response).encode() + b'\n')
+        except OSError:
+            pass
+
+
+def stop_forward(process):
+    if process.poll() is None:
+        process.terminate()
+        process.wait(timeout=10)
+
+
+def bridge(args):
+    hosts = dict.fromkeys(resolve_host(arg) for arg in args)
+    for host in hosts:
+        hosts[host] = transport_session(host)
+    CHANNEL_DIR.mkdir(mode=0o700, exist_ok=True)
+
+    def terminate(signum, frame):
+        raise SystemExit(128 + signum)
+
+    with ExitStack() as stack:
+        previous = signal.signal(signal.SIGTERM, terminate)
+        stack.callback(signal.signal, signal.SIGTERM, previous)
+        selector = stack.enter_context(selectors.DefaultSelector())
+
+        def bind(name, host):
+            path = CHANNEL_DIR / name
+            listener = stack.enter_context(socket.socket(socket.AF_UNIX))
+            listener.bind(str(path))
+            stack.callback(path.unlink, missing_ok=True)
+            listener.listen()
+            selector.register(listener, selectors.EVENT_READ, host)
+            return path
+
+        bind('shared.sock', 'local')
+        forwards = []
+        for i, host in enumerate(hosts):
+            upstream = bind(f'in-{i}.sock', host)
+            process = subprocess.Popen([REX, '-S', host, 'forward', 'new', '-s', hosts[host],
+                                        '-R', f'~/.parley/shared.sock:{upstream}'])
+            stack.callback(stop_forward, process)
+            forwards.append(process)
+        print('serving shared channels, connecting peers:', *hosts, flush=True)
+        while True:
+            for process in forwards:
+                if process.poll() is not None:
+                    raise SystemExit('parley: Rex forward stopped, restart the bridge')
+            for key, _ in selector.select(timeout=1):
+                handle_connection(key.fileobj, key.data, hosts)
+
+
+def close_block(block, host=None):
+    """Drop stale routing information, retaining membership and read positions."""
+    if not isinstance(block, str) or not BLOCK.fullmatch(block):
+        raise ValueError('invalid Rex block')
+    if host or (CHANNEL_DIR / 'parley.db').exists():
+        with closing(channel_db(bool(host))) as db, db:
+            db.execute("DELETE FROM agents WHERE block=? AND substr(address,1,instr(address,'/'))=?",
+                       (block, host + '/' if host else ''))
+    if not host and (CHANNEL_DIR / 'shared.sock').is_socket():
+        rpc(CHANNEL_DIR / 'shared.sock', dict(command='_closed', block=block))
+
+
+def show_agents(shared=False, palette=False):
+    with closing(channel_db(shared)) as db:
+        rows = db.execute('SELECT address,channel,role,cwd,block,updated FROM agents ORDER BY channel,address')
+        if palette:
+            return [dict(address=a, channel=c, role=r, cwd=d, block=b, updated=t)
+                    for a, c, r, d, b, t in rows.fetchmany(2000)]
+        for address, channel, role, cwd, block, updated in rows:
+            print(address, channel, role or '-', json.dumps(cwd), block or '-', updated + 'Z')
+
+
+def palette(args):
+    shared = args[:1] == ['--shared']
+    if shared:
+        args = args[1:]
+    if args == ['agents']:
+        rows = (rpc(CHANNEL_DIR / 'shared.sock', dict(command='agents', palette=True))
+                if shared else show_agents(palette=True))
+        print(json.dumps(rows))
+    elif args and args[0] in ('join', 'leave', 'mention', 'read'):
+        channel_client(args[0], args[1:], shared, human=True)
+    else:
+        raise SystemExit(USAGE)
+
+
+def channel_client(command, args, shared, human=False):
+    sender = 'user:rex' if human else me()
+    if not sender:
+        raise SystemExit('parley: channels require a Claude or Codex session')
+    block = '' if human else os.environ.get('REX_BLOCK', '')
+    if not BLOCK.fullmatch(block):
+        block = ''
+    if shared:
+        offset = {'post': 1, 'mention': 2}.get(command)
+        if not human and offset and args[offset:] == ['-']:
+            args = args[:offset] + [sys.stdin.read()]
+        print(rpc(CHANNEL_DIR / 'shared.sock', dict(command=command, args=args,
+                  sender=sender, cwd=os.getcwd(), block=block)), end='')
+    else:
+        channel_command(command, args, sender, os.getcwd(), block)
+
+
+def channel_command(command, args, sender, cwd, block, routes=None):
+    if not args or not NAME.fullmatch(args[0]):
+        raise SystemExit('parley: invalid channel name')
+    channel, rest = args[0], args[1:]
+    human = sender.rpartition('/')[2] == 'user:rex'
+    if human and (command not in ('join', 'leave', 'mention', 'read') or (command == 'join' and rest)):
+        raise SystemExit(USAGE)
+    role = ''
+    fallback = False
+    if command == 'join':
+        if rest[:1] == ['--role'] and len(rest) >= 2 and NAME.fullmatch(rest[1]):
+            role, rest = rest[1], rest[2:]
+        if rest == ['--rex']:
+            if not block:
+                raise SystemExit('parley: --rex requires a Rex block')
+            fallback, rest = True, []
+    target = None
+    if command == 'mention':
+        if not rest:
+            raise SystemExit(USAGE)
+        target, rest = rest[0], rest[1:]
+    if command in ('post', 'mention'):
+        body = message_body(rest, allow_stdin=routes is None and not human)
+    elif rest and not (command == 'read' and rest == ['--unread']):
+        raise SystemExit(USAGE)
+
+    identity = (channel, sender)
+    with closing(channel_db(routes is not None)) as db, db:
+        db.execute('BEGIN IMMEDIATE')
+        if command == 'join':
+            db.execute('INSERT OR IGNORE INTO members(channel,address) VALUES (?,?)', identity)
+            if not human:
+                db.execute("""INSERT OR REPLACE INTO agents VALUES (?,?,?,?,?,?,CURRENT_TIMESTAMP)""",
+                           (*identity, role, cwd, block, fallback))
+            print(f'joined {channel} as {sender}')
+            return
+        lookup = 'SELECT seen FROM members WHERE channel=? AND address=?'
+        member = db.execute(lookup, identity).fetchone()
+        if not member:
+            raise SystemExit(f'parley: join {channel} first')
+        db.execute('UPDATE agents SET updated=CURRENT_TIMESTAMP,cwd=? WHERE channel=? AND address=?',
+                   (cwd, *identity))
+        if command == 'leave':
+            db.execute('DELETE FROM agents WHERE channel=? AND address=?', identity)
+            db.execute('DELETE FROM members WHERE channel=? AND address=?', identity)
+            print(f'left {channel}')
+        elif command == 'members':
+            for address, name in db.execute("""SELECT m.address,a.role FROM members m LEFT JOIN agents a
+                    USING(channel,address) WHERE m.channel=? ORDER BY m.address""", (channel,)):
+                print(address + (' ' + name if name else ''))
+        elif command == 'read':
+            after = member[0] if rest else 0
+            query = """SELECT id, created, sender, target, body FROM messages
+                       WHERE channel=? AND id>? ORDER BY id"""
+            if human:
+                query += ' DESC LIMIT 200'
+            rows = db.execute(query, (channel, after)).fetchall()
+            if human:
+                rows.reverse()
+            db.commit()
+            for number, created, author, recipient, body in rows:
+                if rest and author == sender:
+                    continue
+                mention = f'@{recipient} ' if recipient else ''
+                print(f'#{number} {created}Z {author}  {mention}{json.dumps(body, ensure_ascii=False)}')
+            sys.stdout.flush()
+            if rows:
+                db.execute("""UPDATE members SET seen=max(seen,?)
+                              WHERE channel=? AND address=?""", (rows[-1][0], *identity))
+        else:
+            if target is not None:
+                if NAME.fullmatch(target):
+                    matches = db.execute('SELECT address FROM agents WHERE channel=? AND role=?',
+                                         (channel, target)).fetchall()
+                    if len(matches) != 1:
+                        raise SystemExit('parley: unknown or ambiguous role, use an address from members')
+                    target = matches[0][0]
+                if (target == sender or not ADDRESS.fullmatch(target.rpartition('/')[2])
+                        or not db.execute(lookup, (channel, target)).fetchone()):
+                    raise SystemExit('parley: choose another member from parley members')
+                route = db.execute('SELECT block FROM agents WHERE channel=? AND address=? AND fallback=1',
+                                   (channel, target)).fetchone()
+            number = db.execute("""INSERT INTO messages(channel,sender,target,body)
+                                   VALUES (?,?,?,?)""", (channel, sender, target, body)).lastrowid
+    if command in ('post', 'mention'):
+        print(f'posted #{number} in {channel}', flush=True)
+        if target:
+            notify_member(channel, number, sender, target, route[0] if route else "", routes)
+
+
 def show():
     home = str(Path.home())
     tilde = lambda path: (path or '?').replace(home, '~', 1)
@@ -392,8 +840,10 @@ def show():
 def main(argv):
     try:
         dispatch(argv)
-    except DiscoveryError as error:
+    except (DiscoveryError, OSError, sqlite3.Error, subprocess.SubprocessError, ValueError) as error:
         raise SystemExit('parley: %s' % error)
+    except KeyboardInterrupt:
+        raise SystemExit(130)
 
 
 def dispatch(argv):
@@ -402,6 +852,25 @@ def dispatch(argv):
         show()
     elif command == 'send':
         send(args)
+    elif command in CHANNEL_COMMANDS:
+        channel_client(command, args, False)
+    elif command == '--shared' and args and args[0] in CHANNEL_COMMANDS:
+        channel_client(args[0], args[1:], True)
+    elif command == 'agents' and not args:
+        show_agents()
+    elif command == 'agents' and args == ['--all-hosts']:
+        show_agents()
+        print(rpc(CHANNEL_DIR / 'shared.sock', {'command': 'agents'}), end='')
+    elif command == 'bridge':
+        bridge(args)
+    elif command == 'palette':
+        palette(args)
+    elif command == '_closed' and len(args) == 1:
+        close_block(args[0])
+    elif command == '_notify' and len(args) == 1:
+        receive_notice(json.loads(args[0]))
+    elif command == 'spawn':
+        spawn(args)
     elif command == 'whoami':
         print(me() or 'none: a plain shell has no reply address')
     else:
