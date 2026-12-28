@@ -108,7 +108,7 @@ action("history", "Open Channel History", function(where)
 end)
 
 action("spawn", "Spawn Agent", function(where)
-  local provider = rex.ui.pick{ title = "Agent", items = { "codex", "claude" } }
+  local provider = rex.ui.pick{ title = "Agent", items = { "codex", "claude", "agy" } }
   if not provider then return end
   local args = { "spawn", provider }
   if where == "shared" then

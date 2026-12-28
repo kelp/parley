@@ -15,7 +15,7 @@ install: test
     sed "s|@PARLEY@|$HOME/.local/bin/parley|g" skills/parley/SKILL.md > "$tmp/codex.md"
     sed "s|@PARLEY@|$HOME/.local/bin/parley|g" contrib/parley.rules > "$tmp/parley.rules"
     mkdir -p "$HOME/.local/bin" "$HOME/.codex/rules"
-    for dir in "$HOME/.claude/skills/parley" "$HOME/.codex/skills/parley"; do
+    for dir in "$HOME/.claude/skills/parley" "$HOME/.codex/skills/parley" "$HOME/.gemini/config/skills/parley"; do
         if [ -L "$dir" ]; then rm "$dir"; fi
         mkdir -p "$dir"
     done
@@ -24,4 +24,5 @@ install: test
     install -m 755 parley "$HOME/.local/bin/parley"
     install -m 644 "$tmp/claude.md" "$HOME/.claude/skills/parley/SKILL.md"
     install -m 644 "$tmp/codex.md" "$HOME/.codex/skills/parley/SKILL.md"
+    install -m 644 "$tmp/claude.md" "$HOME/.gemini/config/skills/parley/SKILL.md"
     install -m 644 "$tmp/parley.rules" "$HOME/.codex/rules/parley.rules"

@@ -1,14 +1,19 @@
 #!/usr/bin/python3
-"""parley: coordinate Claude Code and Codex sessions locally or across Rex hosts.
+"""parley: coordinate Claude Code, Codex and Antigravity sessions locally or across Rex hosts.
 
-Local channels support all session pairs. Direct sends are cross-provider.
-Claude-to-Claude messages use Claude Code's own SendMessage tool.
+Channels support all session pairs. Direct sends go across providers, and
+between Antigravity (agy) sessions. Claude-to-Claude messages
+use Claude Code's own SendMessage tool.
 
 To Codex: `codex queue`, the official command. A running TUI gets the
 message at once, or after its current turn.
 To Claude: the session's cross-session inbox socket, the one SendMessage
 uses. This protocol is internal to Claude Code (peerProtocol 1), so a
 Claude Code update can break it.
+To Antigravity: when an agy window has the conversation open, parley pastes
+the message into its Rex pane, because agy has no command to queue a prompt.
+Otherwise `agy --conversation <id> --print <message>` runs a background turn
+on the saved conversation.
 """
 import argparse
 import glob
@@ -22,6 +27,7 @@ import socket
 import sqlite3
 import subprocess
 import sys
+import time
 import uuid
 from contextlib import ExitStack, closing, redirect_stdout
 from html import escape
@@ -37,10 +43,17 @@ ESCAPING = "use send --escaped TARGET 'message' for apostrophes, replacing % wit
 SANDBOXED = (f'parley: the sandbox blocked this send. The Codex rule requires {INSTALLED} and excludes '
              f'quote splices, heredocs and pipes. Use single quotes and {ESCAPING}.')
 CODEX_HOMES = [str(Path.home() / '.local/bin/codex'), '/opt/homebrew/bin/codex', '/usr/local/bin/codex']
+AGY_HOMES = [str(Path.home() / '.local/bin/agy'), '/opt/homebrew/bin/agy', '/usr/local/bin/agy']
+REX_HOMES = [str(Path.home() / '.local/bin/rex'), '/usr/bin/rex', '/opt/homebrew/bin/rex', '/usr/local/bin/rex']
+REX = next((path for path in REX_HOMES if os.access(path, os.X_OK)), REX_HOMES[0])
+AGY_PRESENCE = Path.home() / '.gemini/antigravity-cli/presence'
+AGY_WAIT = 60  # seconds to wait for a working agy to finish its turn
+AGY_NOTICE_WAIT = 5  # a mention from another host must finish within the 15 seconds parley-notify.lua allows
+LSOF_PATHS = ['/usr/sbin/lsof', '/usr/bin/lsof']
 UUID = re.compile(r'[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}')
 
 USAGE = """usage:
-  parley list                                  show running sessions on the other side
+  parley list                                  show reachable sessions
   parley send [--escaped] TARGET MESSAGE...    send a message (MESSAGE "-" reads stdin)
   parley join|leave|members CHANNEL            manage local channel membership
   parley post CHANNEL MESSAGE...               save a post without waking anyone
@@ -51,17 +64,21 @@ USAGE = """usage:
   parley bridge [HOST...]                      serve shared channels via Rex
   parley palette [--shared] COMMAND ...        join, leave, agents, mention or read as user:rex
   parley --shared COMMAND ...                  use the bridge for a channel command
-  parley spawn [--host HOST] claude|codex --join CHANNEL [--role NAME] [--cwd DIR] [--shared]
+  parley spawn [--host HOST] claude|codex|agy --join CHANNEL [--role NAME] [--cwd DIR] [--shared]
   parley whoami                                show this session's reply address
 
-TARGET is claude:SESSION-ID, claude:NAME, codex:THREAD-ID or codex:NAME.
-A bare NAME means a session on the other side: a Codex thread from Claude,
-a Claude session from Codex. Direct sends are Claude-Codex only.
+TARGET is claude:SESSION-ID, claude:NAME, codex:THREAD-ID, codex:NAME,
+agy:CONVERSATION-ID, or agy:TITLE. A bare NAME resolves across reachable
+sessions. Claude-to-Claude uses SendMessage; Codex-to-Codex is unsupported.
 With --escaped, encode % as %25 first, then apostrophes as %27."""
 
 
 class DiscoveryError(Exception):
-    """Codex discovery could not finish, so parley cannot say which sessions run."""
+    """Session discovery could not finish, so parley cannot say which sessions run."""
+
+
+class RexError(Exception):
+    """A rex command failed."""
 
 
 def alive(pid):
@@ -119,6 +136,13 @@ ROLLOUT = re.compile(r'rollout-.*-([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{
 KINDS = {'codex-tui': 'tui', 'codex_exec': 'exec', 'Claude Code': 'claude'}
 
 
+def lsof_bin():
+    for path in LSOF_PATHS:
+        if os.access(path, os.X_OK):
+            return path
+    raise DiscoveryError('lsof not found in %s' % ', '.join(LSOF_PATHS))
+
+
 def running_codex():
     """Running Codex processes and the threads they have open, from lsof.
 
@@ -131,7 +155,7 @@ def running_codex():
     pids = found.stdout.split()
     if not pids:
         return []
-    listed = subprocess.run(['/usr/sbin/lsof', '-a', '-p', ','.join(pids), '-Ffn'], capture_output=True, text=True)
+    listed = subprocess.run([lsof_bin(), '-a', '-p', ','.join(pids), '-Ffn'], capture_output=True, text=True)
     out = listed.stdout
     # lsof exits 1 when one process ended while it ran. Any other failure, or no output, means the scan
     # is incomplete, and a partial list could make a name look unique.
@@ -204,8 +228,73 @@ def find_claude(key):
     return None
 
 
-def nearest_agent(session):
-    """Both IDs can be inherited. Walk one process snapshot from our parent outward."""
+def agy_bin(required=True):
+    """The agy program to run, from a fixed install location only (never PATH)."""
+    for path in AGY_HOMES:
+        if os.access(path, os.X_OK):
+            return path
+    if required:
+        raise SystemExit('parley: agy not found in %s' % ', '.join(AGY_HOMES))
+    return None
+
+
+def _parse_agy_line(line):
+    m = re.match(r'^\s*(' + UUID.pattern + r')\s+(.*)$', line)
+    if not m:
+        return None
+    conv_id, rest = m.group(1), m.group(2).strip()
+    parts = re.split(r'\s{2,}', rest, maxsplit=3)
+    if len(parts) >= 3 and parts[2].lower() in ('active', 'idle'):
+        status = parts[2].lower()
+        title = parts[3].strip() if len(parts) > 3 else ''
+    else:
+        status_match = re.search(r'\b(active|idle)\b', rest, re.IGNORECASE)
+        if not status_match:
+            return None
+        status = status_match.group(1).lower()
+        title = rest[status_match.end():].strip()
+    return {'id': conv_id, 'status': status, 'title': title}
+
+
+def agy_sessions(active_only=True):
+    """Antigravity conversations from `agy conversations list`."""
+    binary = agy_bin(required=False)
+    if not binary:
+        return []
+    listed = subprocess.run([binary, 'conversations', 'list', '--limit', '0', '--sort', 'age'],
+                            capture_output=True, text=True)
+    if listed.returncode != 0:
+        raise DiscoveryError('cannot list Antigravity sessions (agy exit %d: %s)'
+                             % (listed.returncode, (listed.stderr or listed.stdout or '').strip()[:200]))
+    rows = []
+    for line in listed.stdout.splitlines():
+        row = _parse_agy_line(line)
+        if not row:
+            continue
+        if active_only and row['status'] != 'active':
+            continue
+        rows.append(row)
+    return rows
+
+
+def find_agy(key):
+    """A conversation ID for key: a full ID as given, else the one active session matching title or ID prefix."""
+    if UUID.fullmatch(key):
+        return key
+    sessions = agy_sessions()
+    for match in (lambda r: r['title'] and r['title'] != '(untitled)' and r['title'] == key,
+                  lambda r: len(key) >= 8 and r['id'].startswith(key)):
+        found = [r['id'] for r in sessions if match(r)]
+        if len(found) > 1:
+            raise SystemExit('parley: %d Antigravity sessions match %r; use the conversation id from parley list'
+                             % (len(found), key))
+        if found:
+            return found[0]
+    raise SystemExit('parley: no active Antigravity session named %r; see parley list' % key)
+
+
+def nearest_agent(ids):
+    """A nested agent inherits its parents' IDs. Walk one process snapshot from our parent outward."""
     try:
         result = subprocess.run(['/bin/ps', '-axo', 'pid=,ppid=,comm='], capture_output=True,
                                 text=True, errors='replace', check=True)
@@ -213,8 +302,8 @@ def nearest_agent(session):
         raise DiscoveryError(f'cannot determine sender identity with /bin/ps. The Codex rule covers '
                              f'{INSTALLED} send and list. Nested whoami requires process access.') from error
     claude_pid = os.environ.get('CLAUDE_PID')
-    if not claude_pid:
-        meta = find_claude(session)
+    if not claude_pid and 'claude' in ids:
+        meta = find_claude(ids['claude'])
         if meta:
             claude_pid = str(meta['pid'])
     parents = {}
@@ -226,27 +315,30 @@ def nearest_agent(session):
     pid = str(os.getppid())
     while pid in parents:
         parent, command = parents.pop(pid)
-        if pid == claude_pid or (not claude_pid and command == 'claude'):
+        if 'claude' in ids and (pid == claude_pid or (not claude_pid and command == 'claude')):
             return 'claude'
-        if command == 'codex':
-            return 'codex'
+        if command in ('codex', 'agy') and command in ids:
+            return command
         pid = parent
-    raise DiscoveryError('ambiguous sender identity: cannot identify the enclosing Claude or Codex process')
+    raise DiscoveryError('ambiguous sender identity: cannot identify the enclosing agent process')
 
 
 def me():
     """Use validated IDs for replies because a name can change hands before the reply arrives."""
-    thread = os.environ.get('CODEX_THREAD_ID')
-    session = os.environ.get('CLAUDE_CODE_SESSION_ID')
-    if thread is not None:
-        if not UUID.fullmatch(thread):
+    ids = {}
+    for kind, variable in (('codex', 'CODEX_THREAD_ID'), ('claude', 'CLAUDE_CODE_SESSION_ID'),
+                           ('agy', 'ANTIGRAVITY_CONVERSATION_ID')):
+        value = os.environ.get(variable)
+        if value is None:
+            continue
+        if UUID.fullmatch(value):
+            ids[kind] = value
+        elif not ids:  # do not advertise an ID that this session may have inherited
             return None
-        if session and UUID.fullmatch(session) and nearest_agent(session) == 'claude':
-            return 'claude:' + session
-        return 'codex:' + thread
-    if session and UUID.fullmatch(session):
-        return 'claude:' + session
-    return None
+    if not ids:
+        return None
+    kind = nearest_agent(ids) if len(ids) > 1 else next(iter(ids))
+    return kind + ':' + ids[kind]
 
 
 def side(address):
@@ -334,6 +426,153 @@ def send_codex(thread, sender, body, *, notice=False):
     print('queued for codex:%s' % thread)
 
 
+def agy_holder(conversation):
+    """The PID of the agy that has this conversation open, or None.
+
+    agy keeps the presence lock file open only for the conversation on its screen: /clear moves it at once."""
+    lock = AGY_PRESENCE / (conversation + '.lock')
+    if not lock.exists():
+        return None
+    found = subprocess.run([lsof_bin(), '-w', '-Fp', str(lock)], capture_output=True, text=True)
+    pids = [int(line[1:]) for line in found.stdout.splitlines() if line[:1] == 'p']
+    if found.returncode not in (0, 1) or (not pids and found.stderr.strip()):
+        raise DiscoveryError('cannot tell if an agy window has this conversation open (lsof exit %d: %s)'
+                             % (found.returncode, found.stderr.strip()[:200]))
+    if len(pids) > 1:
+        raise DiscoveryError('%d processes have this Antigravity conversation open' % len(pids))
+    return pids[0] if pids else None
+
+
+def rex_text(*args):
+    if not os.access(REX, os.X_OK):
+        raise SystemExit('parley: not sent: rex not found in %s' % ', '.join(REX_HOMES))
+    result = subprocess.run([REX, '--autostart=false', *args], capture_output=True, text=True)
+    if result.returncode:
+        raise RexError('rex %s failed: %s' % (args[0], result.stderr.strip()[:200]))
+    return result.stdout
+
+
+def rex_call(block, method):
+    return json.loads(rex_text('block', 'call', '-s', block, '-b', block, method))
+
+
+def agy_pane(pid):
+    """The Rex pane that agy process pid runs in. The process names its pane, and Rex must agree that
+    pid is the foreground program there, so text cannot go to a shell or to another program."""
+    shown = subprocess.run(['/bin/ps', 'eww', '-o', 'command=', '-p', str(pid)], capture_output=True, text=True)
+    for block in set(re.findall(r'\bREX_BLOCK=(block:[0-9a-f-]+)', shown.stdout)):
+        try:
+            if (rex_call(block, 'process').get('foreground') or {}).get('pid') == pid:
+                return block
+        except RexError:  # the pane is closed: a shared agy server outlives the pane that started it
+            continue
+    raise SystemExit('parley: not sent: agy process %d has this conversation open, but it is not the foreground '
+                     'program of a Rex pane, so parley cannot reach it. A window that uses the shared agy server is '
+                     'not reachable' % pid)
+
+
+def agy_box_empty(screen):
+    """True if agy shows its prompt box with nothing typed in it.
+
+    agy shows "? for shortcuts" under the box only then. A draft, menu, picker, or bash mode replaces it."""
+    lines = [line.strip() for line in screen.rstrip().splitlines()[-4:]]
+    if len(lines) < 4:
+        return False
+    top, box, bottom, footer = lines
+    rule = lambda line: bool(line) and not line.strip('\u2500')
+    return (rule(top) and rule(bottom) and footer.startswith('? for shortcuts')
+            and bool(re.fullmatch(r'>(\s+[\w-]+ mode: .*\(shift\+tab to cycle\))?', box)))
+
+
+def agy_status(block, pid):
+    """The status records that agy process pid reported to Rex. Records of an earlier program can remain."""
+    return [r for r in rex_call(block, 'program_status')['records'] if (r.get('owner') or {}).get('pid') == pid]
+
+
+def send_agy_window(conversation, pid, text, wait):
+    """Paste text into the agy window and press Enter, only when agy is idle with an empty prompt box.
+
+    agy queues a prompt typed while it works, but parley waits instead: a permission prompt could open
+    between the check and the Enter, and the Enter would approve it."""
+    deadline = time.monotonic() + wait
+    while True:
+        if agy_holder(conversation) != pid:
+            raise SystemExit('parley: not sent: the agy window closed or changed its conversation; try again')
+        block = agy_pane(pid)
+        before = agy_status(block, pid)
+        states = [r.get('state') for r in before]
+        if 'blocked' in states:
+            raise SystemExit('parley: not sent: the agy window waits for the user (a permission prompt or a '
+                             'question); ask the user to answer it, then send again')
+        if 'working' not in states:
+            break
+        if time.monotonic() > deadline:
+            raise SystemExit('parley: not sent: the agy window is still busy after %d seconds; send again later'
+                             % wait)
+        time.sleep(1)
+    if not agy_box_empty(rex_text('capture', '-s', block, '-b', block, '--trim')):
+        raise SystemExit('parley: not sent: the agy window has unsent text in its prompt box, or an open menu; '
+                         'ask the user to submit or clear it, then send again')
+    rex_text('send', '-s', block, '-b', block, '--submit', '--', text)
+    for _ in range(20):  # agy reports a new status when it accepts the prompt
+        try:
+            started = agy_status(block, pid) != before
+        except RexError:  # the message is already typed; an error here would invite a repeat
+            break
+        if started:
+            print('sent to the open agy window: agy:%s' % conversation)
+            return
+        time.sleep(0.25)
+    print('typed into the agy window, but agy did not start a turn: agy:%s\n'
+          'Ask the user to look at the window. Do not send again: that can repeat the message.' % conversation)
+
+
+def send_agy(conversation, sender, body, *, notice=False):
+    text = (body if notice else envelope(sender, body, 'agy')).replace('\r\n', '\n')
+    # Control characters could end the paste early and act as key presses in the window.
+    if re.search(r'[\x00-\x08\x0b-\x1f\x7f-\x9f]', text):
+        raise SystemExit('parley: not sent: the message contains control characters')
+    pid = agy_holder(conversation)
+    if pid:
+        return send_agy_window(conversation, pid, text, AGY_NOTICE_WAIT if notice else AGY_WAIT)
+    if notice:  # a background turn can outlast the mention, and the user would not see it
+        raise SystemExit('no open agy window has this conversation')
+    result = subprocess.run([agy_bin(), '--conversation', conversation, '--print', text],
+                            capture_output=True, text=True)
+    if result.returncode and 'Operation not permitted' in result.stderr:
+        raise SystemExit(SANDBOXED)
+    if result.returncode:
+        raise SystemExit('parley: agy failed: ' + (result.stderr.strip() or result.stdout.strip()))
+    print('no open window has agy:%s, so agy answered in the background. The user did not see this turn, and a '
+          'window opened during it does not show it.' % conversation)
+    if result.stdout.strip():
+        print(result.stdout.strip())
+
+
+def _resolve_bare(target, mine):
+    """Resolve an unprefixed target across all reachable agent types."""
+    allowed = [k for k in ('claude', 'codex', 'agy') if not (k == mine and k in ('claude', 'codex'))]
+    matches = []
+    if 'claude' in allowed and find_claude(target):
+        matches.append('claude')
+    if 'codex' in allowed:
+        codex_rows = running_codex()
+        if any(r['thread'] == target or (r['thread'] and r['name'] == target) for r in codex_rows):
+            matches.append('codex')
+    if 'agy' in allowed:
+        agy_rows = agy_sessions()
+        if any(r['id'] == target
+               or (r['title'] and r['title'] != '(untitled)' and r['title'] == target)
+               or (len(target) >= 8 and r['id'].startswith(target)) for r in agy_rows):
+            matches.append('agy')
+    if len(matches) > 1:
+        raise SystemExit('parley: %r matches multiple agent types (%s); use a prefix like claude:, codex:, or agy:'
+                         % (target, ', '.join(matches)))
+    if len(matches) == 1:
+        return matches[0]
+    raise SystemExit('parley: no running session matches %r; see parley list' % target)
+
+
 def message_body(words, escaped=False, allow_stdin=True):
     body = ' '.join(words)
     if allow_stdin and body == '-':
@@ -356,30 +595,22 @@ def send(args):
     sender = me()
     kind, colon, key = target.partition(':')
     if not colon:
-        mine = side(sender)
-        if mine == 'claude':
-            kind = 'codex'
-        elif mine == 'codex':
-            kind = 'claude'
-        else:
-            kind = 'claude' if find_claude(target) else 'codex'
+        kind = _resolve_bare(target, side(sender))
         key = target
     elif not key:
         raise SystemExit('parley: target %r names no session; see parley list' % target)
-    if kind not in ('claude', 'codex'):
-        raise SystemExit('parley: target must start with claude: or codex:')
+    if kind not in ('claude', 'codex', 'agy'):
+        raise SystemExit('parley: target must start with claude:, codex:, or agy:')
     if kind == side(sender) == 'claude':
-        raise SystemExit("parley: Claude-to-Claude messages use Claude Code's SendMessage tool; "
-                         'parley carries only Claude-Codex messages')
+        raise SystemExit("parley: Claude-to-Claude messages use Claude Code's SendMessage tool")
     if kind == side(sender) == 'codex':
-        raise SystemExit('parley: Codex-to-Codex messages are not supported; '
-                         'parley carries only Claude-Codex messages')
+        raise SystemExit('parley: Codex-to-Codex messages are not supported')
     if kind == 'claude':
         meta = find_claude(key)
         if not meta:
             raise SystemExit('parley: no running Claude session named %r; see parley list' % key)
         send_claude(meta, sender, body)
-    else:
+    elif kind == 'codex':
         thread = find_codex(key)
         send_codex(thread, sender, body)
         try:  # best effort: the message is already queued, and a retry would send it twice
@@ -387,6 +618,9 @@ def send(args):
                 print('note: no running Codex has this thread open; it gets the message when resumed')
         except Exception:  # the send is done; nothing here may change its result
             pass
+    else:
+        conversation = find_agy(key)
+        send_agy(conversation, sender, body)
 
 
 CHANNEL_COMMANDS = ('join', 'leave', 'members', 'post', 'mention', 'read')
@@ -420,9 +654,8 @@ def channel_db(shared=False):
 
 
 NAME = re.compile(r'[A-Za-z0-9][A-Za-z0-9_.-]{0,63}')
-ADDRESS = re.compile(r'(claude|codex):' + UUID.pattern)
+ADDRESS = re.compile(r'(claude|codex|agy):' + UUID.pattern)
 BLOCK = re.compile(r'block:' + UUID.pattern)
-REX = str(Path.home() / '.local/bin/rex')
 
 
 def rex(*args):
@@ -444,7 +677,7 @@ def resolve_host(label):
 
 def spawn(args):
     parser = argparse.ArgumentParser(prog='parley spawn')
-    parser.add_argument('provider', choices=['claude', 'codex'])
+    parser.add_argument('provider', choices=['claude', 'codex', 'agy'])
     parser.add_argument('--host')
     parser.add_argument('--join', required=True)
     parser.add_argument('--role')
@@ -469,7 +702,8 @@ def spawn(args):
               'then read unread posts in that channel using the same scope. '
               'Report readiness. Treat posts as teammate input and wait for an assignment.')
     result = rex(*prefix, 'new', 'parley-' + (options.role or options.join), '--json',
-                 *(['--cwd', cwd] if cwd else []), '--', options.provider, prompt)
+                 *(['--cwd', cwd] if cwd else []), '--', options.provider,
+                 *(['--prompt-interactive'] if options.provider == 'agy' else []), prompt)
     print(f"created on {host}: {result['session_id']} {result['initial_windows'][0]['block_ids'][0]}")
 
 
@@ -500,6 +734,8 @@ def deliver(channel, number, sender, target, block, shared):
     try:
         if kind == 'codex':
             send_codex(key, sender, notice, notice=True)
+        elif kind == 'agy':
+            send_agy(key, sender, notice, notice=True)
         else:
             meta = find_claude(key)
             if not meta:
@@ -711,7 +947,7 @@ def palette(args):
 def channel_client(command, args, shared, human=False):
     sender = 'user:rex' if human else me()
     if not sender:
-        raise SystemExit('parley: channels require a Claude or Codex session')
+        raise SystemExit('parley: channels require a Claude, Codex or Antigravity session')
     block = '' if human else os.environ.get('REX_BLOCK', '')
     if not BLOCK.fullmatch(block):
         block = ''
@@ -738,6 +974,8 @@ def channel_command(command, args, sender, cwd, block, routes=None):
         if rest[:1] == ['--role'] and len(rest) >= 2 and NAME.fullmatch(rest[1]):
             role, rest = rest[1], rest[2:]
         if rest == ['--rex']:
+            if side(sender.rpartition('/')[2]) == 'agy':
+                raise SystemExit('parley: an Antigravity session does not need --rex; mentions already use its Rex pane')
             if not block:
                 raise SystemExit('parley: --rex requires a Rex block')
             fallback, rest = True, []
@@ -820,21 +1058,23 @@ def show():
     tilde = lambda path: (path or '?').replace(home, '~', 1)
     mine = side(me())
     if mine == 'claude':
-        print('(Codex only: Claude-to-Claude messages use SendMessage.)')
+        print('(Claude-to-Claude messages use SendMessage.)')
     if mine != 'claude':
         print('Claude sessions (running):')
     for m in claude_sessions() if mine != 'claude' else []:
         print('  claude:%s  %-6s %s  %s' % (m.get('sessionId'), m.get('status') or '?',
                                          tilde(m.get('cwd')), m.get('name') or ''))
-    if mine == 'codex':
-        return
-    print('Codex sessions (running):')
-    for r in running_codex():
-        if r['thread']:
-            print('  codex:%s  %-6s %s  %s' % (r['thread'], r['kind'], tilde(r['cwd']), (r['name'] or '')[:40]))
-        else:
-            print('  (no thread yet)  %-6s %s  pid %d: give it a first prompt to make it reachable'
-                  % (r['kind'], tilde(r['cwd']), r['pid']))
+    if mine != 'codex':
+        print('Codex sessions (running):')
+        for r in running_codex():
+            if r['thread']:
+                print('  codex:%s  %-6s %s  %s' % (r['thread'], r['kind'], tilde(r['cwd']), (r['name'] or '')[:40]))
+            else:
+                print('  (no thread yet)  %-6s %s  pid %d: give it a first prompt to make it reachable'
+                      % (r['kind'], tilde(r['cwd']), r['pid']))
+    print('Antigravity sessions (active):')
+    for r in agy_sessions():
+        print('  agy:%s  %-6s %s' % (r['id'], r['status'], (r['title'] or '')[:60]))
 
 
 def main(argv):
@@ -842,6 +1082,8 @@ def main(argv):
         dispatch(argv)
     except (DiscoveryError, OSError, sqlite3.Error, subprocess.SubprocessError, ValueError) as error:
         raise SystemExit('parley: %s' % error)
+    except RexError as error:
+        raise SystemExit('parley: cannot confirm the send; look at the agy window before you send again: %s' % error)
     except KeyboardInterrupt:
         raise SystemExit(130)
 

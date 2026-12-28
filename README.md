@@ -1,8 +1,9 @@
 # parley
 
-Coordinate Claude Code and Codex sessions locally or across Rex hosts.
-Direct messages between Claude and Codex arrive as prompts with a reply command.
-The local channel store uses only Python’s standard library. Rex is optional.
+Coordinate Claude Code, Codex and Antigravity (`agy`) sessions locally or
+across Rex hosts. Direct messages arrive as prompts with a reply command.
+The local channel store uses only Python’s standard library. Rex is
+optional, except to reach an open `agy` window.
 
 ## Channels
 
@@ -26,6 +27,10 @@ parley leave feature-auth
   full address from `members` or a unique role. It saves a public post, then sends just a
   notification via the recipient's native transport. Same-provider mentions
   use these transports too. If notification fails, the post remains.
+- A mention of an `agy` member is typed into its open Rex window. It fails
+  if no window has the conversation open, if agy stays busy for 5 seconds,
+  or if the window is not safe to type into. It never starts a background
+  turn.
   Both commands accept `-` for stdin.
 - A full read shows history in ID order with UTC timestamps and JSON-quoted
   bodies. Both reads advance only your session's cursor. Unread skips your
@@ -183,24 +188,29 @@ pane's foreground program and direct child before submitting a fixed notice
 with `rex send --submit`. Shell-hosted agents are skipped. The post body
 never goes into the terminal. A queued or silently dropped native message
 doesn't trigger fallback. A submission is not a delivery receipt.
+Antigravity sessions can't use `--rex`: their mentions already go through Rex.
 
 ## Direct messages
 
 ```
-parley list                                  running sessions on the other side
+parley list                                  reachable sessions
 parley send [--escaped] TARGET MESSAGE...    send a message ("-" reads stdin)
 parley whoami                                this session's reply address
 ```
 
-TARGET is `claude:SESSION-ID`, `claude:NAME`, `codex:THREAD-ID` or
-`codex:NAME`. A bare NAME means a session on the other side.
+TARGET is `claude:SESSION-ID`, `claude:NAME`, `codex:THREAD-ID`,
+`codex:NAME`, `agy:CONVERSATION-ID`, or `agy:TITLE`. A bare NAME
+resolves across reachable sessions.
 
 ## Requirements
 
 - macOS, with `/usr/bin/python3`
-- Claude Code and the Codex CLI (direct messaging previously tested with codex-cli 0.172.0)
+- Claude Code, the Codex CLI (direct messaging previously tested with
+  codex-cli 0.172.0), and/or the Antigravity CLI (`agy`)
+- Rex, to reach an open `agy` window
 - [just](https://just.systems) to install
-- For Rex features, install a trusted Rex CLI at `~/.local/bin/rex` with
+- For Rex features, install a trusted Rex CLI in `~/.local/bin`, `/usr/bin`,
+  `/opt/homebrew/bin` or `/usr/local/bin`, with
   Unix socket forwarding, Lua session execution, JSON process inspection
   and `send --submit`.
   Forwarding was checked with Rex 1.1.0-preview.4. Spawned agents must
@@ -228,7 +238,8 @@ This runs the tests and installs copies, not links:
 
 - `parley` to `~/.local/bin/parley`
 - the Lua actions and watcher to `~/.local/share/parley/` (Rex config stays unchanged)
-- the skill to `~/.claude/skills/parley` and `~/.codex/skills/parley`
+- the skill to `~/.claude/skills/parley`, `~/.codex/skills/parley`, and
+  `~/.gemini/config/skills/parley`
 - `contrib/parley.rules` to `~/.codex/rules/parley.rules`
 
 For Claude, add these to `permissions.allow` in
@@ -241,6 +252,13 @@ another session asked for.
     "Bash(parley read:*)", "Bash(parley post:*)", "Bash(parley mention:*)"
 ```
 
+For Antigravity, add these to `permissions.allow` in
+`~/.gemini/antigravity-cli/settings.json`:
+
+```json
+"command(regex:parley (send|list|whoami|join|leave|members|read|post|mention).*)"
+```
+
 Restart running sessions to load the skill and the rule.
 
 ## How it works
@@ -251,18 +269,33 @@ Restart running sessions to load the skill and the rule.
   gives its working directory and its open thread file. A Codex has no
   thread until its first prompt, and until then it cannot receive
   messages.
+- **Finding Antigravity sessions:** `agy conversations list` gives
+  active conversations, their IDs, and their titles.
 - **To Codex:** `codex queue --thread ... --message ...`. A running TUI
   gets the message at once, or after its current turn.
 - **To Claude:** the session's cross-session inbox socket, the channel
   that SendMessage uses. This protocol is internal to Claude Code, so an
   update can break it. The socket sends no acknowledgement, so parley
   reports "sent", not "delivered".
+- **To Antigravity, in an open window:** agy has no command that
+  queues a prompt, so parley pastes the message into the window's Rex
+  pane and presses Enter. agy holds a lock file for the conversation
+  on its screen. parley finds the process that holds it and the pane
+  that process runs in, and checks that agy is the pane's foreground
+  program. It waits up to 60 seconds for a busy agy. It refuses to
+  type at a permission prompt, over unsent text, or into an open menu.
+  A window outside Rex, or one that uses the shared server (`agy
+  --server`), is not reachable. An agy update that changes the prompt
+  box makes parley refuse.
+- **To Antigravity, with no open window:** `agy --conversation ... --print
+  ...`. Runs a background turn on the saved conversation and prints its
+  response.
 
 Each message carries the sender's address as an ID, never a name,
 because a name can change hands. A message sent from a plain shell has
 no reply address.
 
-When both agent IDs are present, parley checks the nearest enclosing agent
+When more than one agent ID is present, parley checks the nearest enclosing agent
 with `/bin/ps`. If it cannot identify the sender, it stops before sending.
 The installed rule covers local channel commands, `send` and `list`.
 In a nested session, `whoami`
@@ -292,8 +325,8 @@ sandbox without approval. Shared commands, `agents`, `bridge`, `palette` and
 
 Nothing that runs outside the sandbox comes from a place that a
 sandboxed agent can write: parley runs `/usr/bin/python3`, `/bin/ps`,
-`pgrep` and `lsof` by absolute path, and `codex` only from `~/.local/bin`,
-`/opt/homebrew/bin` or `/usr/local/bin`. The Rex fallback uses `~/.local/bin/rex`. This holds
+`pgrep` and `lsof` by absolute path, and `codex`, `agy` and `rex` only from
+fixed install locations such as `~/.local/bin`, never from `PATH`. This holds
 only when the Codex workspace does not contain `~/.local/bin`, so do not
 start Codex in `~`.
 
