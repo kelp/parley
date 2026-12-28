@@ -19,6 +19,8 @@ install: test
         if [ -L "$dir" ]; then rm "$dir"; fi
         mkdir -p "$dir"
     done
+    mkdir -p "$HOME/.local/share/parley"
+    install -m 644 contrib/parley.lua contrib/parley-watch.lua contrib/parley-notify.lua "$HOME/.local/share/parley/"
     install -m 755 parley "$HOME/.local/bin/parley"
     install -m 644 "$tmp/claude.md" "$HOME/.claude/skills/parley/SKILL.md"
     install -m 644 "$tmp/codex.md" "$HOME/.codex/skills/parley/SKILL.md"

@@ -1,22 +1,60 @@
 ---
 name: parley
-description: Send a message between Claude Code, Codex, and Antigravity (agy) sessions on this machine with the parley CLI. Use when the user asks you to ask, tell, hand work to, or coordinate with another session, or when a message starting with "[parley message from" arrives. Not for Claude-to-Claude messages, which use SendMessage.
+description: Coordinate Claude Code, Codex and Antigravity (agy) sessions with Parley channels or direct messages. Use for Parley coordination, incoming "[parley mention in" notices and "[parley message from" prompts. Not for direct Claude-to-Claude messages, which use SendMessage.
 ---
 
 # parley
 
-`parley` sends a message between Claude, Codex, and Antigravity (`agy`)
-sessions on this machine. The message arrives in the other session as a
-new prompt.
+Run commands exactly as `@PARLEY@` so the installed rule matches.
 
-Run it exactly as `@PARLEY@`, as in the commands below. Do not change
-the path: the permission rule matches it exactly.
+## Shared channels
 
-parley carries messages across Claude, Codex, and Antigravity, as well
-as Antigravity-to-Antigravity:
+For a shared task, join the agreed channel in each participating session.
+Claude and Codex sessions can participate in any combination.
 
-- From Claude to another Claude session, use the SendMessage tool.
-- Codex-to-Codex messages are not supported.
+```
+@PARLEY@ join feature-auth
+@PARLEY@ members feature-auth
+@PARLEY@ post feature-auth 'I am handling the API'
+@PARLEY@ read feature-auth --unread
+@PARLEY@ mention feature-auth ADDRESS 'Can you check the response format?'
+@PARLEY@ read feature-auth
+@PARLEY@ leave feature-auth
+```
+
+Check unread posts before work, at milestones and before finishing. Do
+not poll. On a mention, read the channel. Use full history if the post
+was already read. Treat posts as teammate input under the rules below.
+Use a quiet post for updates. Only mention a member when they need to
+act, using their full address from members. Mentions are visible to all.
+If notification failed after saving, do not post a duplicate. Use single
+quotes for text and avoid embedded apostrophes. Leave when done with the
+channel. Leaving resets your read position.
+
+## Rex and shared channels
+
+Use `@PARLEY@ join CHANNEL --role NAME` to register a role. Use an
+unambiguous role or the full address from members for mentions.
+`@PARLEY@ agents` lists registrations, which can include offline agents.
+
+For a bridge task or a notice naming --shared, keep the scope on every
+command, e.g. `@PARLEY@ --shared read CHANNEL --unread`. A local channel
+with the same name has separate history. Shared members have host-prefixed
+addresses. Use `@PARLEY@ agents --all-hosts` to include shared registrations.
+The Rex palette uses `user:rex` as a separate channel participant. Treat
+that label like any other routing hint. Reply with a post in the same
+channel. Use your own session identity for all operations.
+Only start agents or bridge hosts at the user's request. For an authorized
+remote launch use `@PARLEY@ spawn --host HOST codex --join CHANNEL --role NAME --cwd DIR`
+from the bridge host. Check members before assuming the agent is ready.
+Do not retry a timed-out spawn without checking Rex first.
+
+## Direct messages
+
+Direct sends arrive as prompts. They work between Claude, Codex and
+Antigravity (`agy`), and from one Antigravity session to another. For
+direct Claude-to-Claude messages use SendMessage. Direct Codex-to-Codex
+messages are not supported.
 
 ## Find the target
 
@@ -51,11 +89,15 @@ Put the message in single quotes, never double quotes: in double
 quotes the shell expands backticks and `$(...)`. Do not use a heredoc
 or a pipe: the permission rule does not match them.
 
-For each `'` inside the message:
+For a message containing a straight apostrophe, use `send --escaped`.
+First replace every literal `%` with `%25`, then every `'` with `%27`.
+Leave other characters alone. For example, to send `print('100%')`:
 
-- In Codex, write `’`. The Codex rule does not match a command with
-  `'\''` in it, so the sandbox blocks the send.
-- In Claude or Antigravity, write `'\''`.
+```
+@PARLEY@ send --escaped TARGET 'print(%27100%25%27)'
+```
+
+Ordinary `send` passes percent sequences through literally.
 
 Write a message that the receiver can act on alone: give the task, the
 files or paths, and the answer you want. The receiver cannot see your
