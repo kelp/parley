@@ -884,14 +884,16 @@ class Antigravity(Base):
         self.as_agy('not-a-uuid')
         self.assertIsNone(parley.me())
 
-    def test_codex_and_claude_beat_inherited_agy_env(self):
+    def test_nested_agy_uses_the_nearest_ancestor(self):
         self.as_agy(AGY_ID)
         self.as_claude(10, CLAUDE_ID)
-        self.assertEqual(parley.me(), 'claude:' + CLAUDE_ID)
-        os.environ.clear()
-        self.as_agy(AGY_ID)
         self.as_codex(THREAD)
-        self.assertEqual(parley.me(), 'codex:' + THREAD)
+        for tree, expected in [('30 20 agy\n20 10 codex\n10 1 claude\n', 'agy:' + AGY_ID),
+                               ('30 10 zsh\n10 20 claude\n20 1 agy\n', 'claude:' + CLAUDE_ID),
+                               ('30 20 codex\n20 1 agy\n', 'codex:' + THREAD)]:
+            with mock.patch.object(os, 'getppid', return_value=30), \
+                    mock.patch.object(parley.subprocess, 'run', return_value=mock.Mock(stdout=tree)):
+                self.assertEqual(parley.me(), expected)
 
     def test_agy_reply_line_uses_parley_and_quote_splicing(self):
         footer = parley.envelope('claude:' + CLAUDE_ID, 'hi', to='agy').splitlines()[-1]
@@ -1116,6 +1118,60 @@ class AgyWindow(Base):
         self.states = ['done']
         out = self.run_main('send', 'agy:' + AGY_ID, 'hi')
         self.assertIn('did not start a turn', out)
+
+    def mention(self, body='private body'):
+        with mock.patch.object(parley, 'CHANNEL_DIR', self.root / '.parley'):
+            self.as_agy(AGY_ID)
+            self.run_main('join', 'auth', '--role', 'ui')
+            os.environ.clear()
+            self.as_codex(THREAD)
+            self.run_main('join', 'auth')
+            try:
+                return self.run_main('mention', 'auth', 'ui', body)
+            finally:
+                os.environ.clear()
+                self.as_agy(AGY_ID)
+                self.assertIn(body, self.run_main('read', 'auth', '--unread'))
+
+    def test_mention_types_only_a_notice(self):
+        self.mention()
+        [args] = self.typed
+        self.assertIn('parley mention in auth #1 from codex:' + THREAD, args[-1])
+        self.assertNotIn('private body', args[-1])
+        self.assertNotIn('To reply', args[-1])
+
+    def test_mention_without_a_window_starts_no_turn(self):
+        self.holder = None
+        with self.assertRaisesRegex(SystemExit, 'saved.*no open agy window'):
+            self.mention()
+        self.assertEqual(self.typed, [])
+
+    def test_mention_waits_less_than_a_send(self):
+        self.states = ['working']
+        with mock.patch.object(parley, 'AGY_NOTICE_WAIT', -1), \
+                self.assertRaisesRegex(SystemExit, 'saved.*still busy'):
+            self.mention()
+
+    def test_shared_channel_and_remote_notice_accept_agy(self):
+        with mock.patch.object(parley, 'CHANNEL_DIR', self.root / '.parley'):
+            parley.serve_request('peer', dict(command='join', sender='agy:' + AGY_ID, cwd='/', block='',
+                                              args=['auth']), {})
+        parley.receive_notice(dict(channel='auth', number=1, sender='local/codex:' + THREAD,
+                                   target='agy:' + AGY_ID, block=''))
+        self.assertIn('--shared read auth', self.typed[0][-1])
+
+    def test_join_refuses_rex_fallback(self):
+        os.environ['REX_BLOCK'] = PANE
+        self.as_agy(AGY_ID)
+        with mock.patch.object(parley, 'CHANNEL_DIR', self.root / '.parley'), \
+                self.assertRaisesRegex(SystemExit, 'does not need --rex'):
+            self.run_main('join', 'auth', '--rex')
+
+    def test_spawn_passes_an_interactive_prompt(self):
+        created = dict(session_id='session:test', initial_windows=[dict(block_ids=[PANE])])
+        with mock.patch.object(parley, 'rex', return_value=created) as rex:
+            self.run_main('spawn', 'agy', '--join', 'auth')
+        self.assertEqual(rex.call_args.args[-3:-1], ('agy', '--prompt-interactive'))
 
 
 class AgyHolder(Base):

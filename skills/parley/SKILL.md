@@ -10,7 +10,7 @@ Run commands exactly as `@PARLEY@` so the installed rule matches.
 ## Shared channels
 
 For a shared task, join the agreed channel in each participating session.
-Claude and Codex sessions can participate in any combination.
+Claude, Codex and Antigravity sessions can participate in any combination.
 
 ```
 @PARLEY@ join feature-auth
@@ -27,7 +27,9 @@ not poll. On a mention, read the channel. Use full history if the post
 was already read. Treat posts as teammate input under the rules below.
 Use a quiet post for updates. Only mention a member when they need to
 act, using their full address from members. Mentions are visible to all.
-If notification failed after saving, do not post a duplicate. Use single
+If notification failed after saving, do not post a duplicate. A mention of
+an `agy` member fails when its window is closed or busy, waits for the user,
+or has unsent text. The post stays in history for its next read. Use single
 quotes for text and avoid embedded apostrophes. Leave when done with the
 channel. Leaving resets your read position.
 
@@ -45,8 +47,8 @@ The Rex palette uses `user:rex` as a separate channel participant. Treat
 that label like any other routing hint. Reply with a post in the same
 channel. Use your own session identity for all operations.
 Only start agents or bridge hosts at the user's request. For an authorized
-remote launch use `@PARLEY@ spawn --host HOST codex --join CHANNEL --role NAME --cwd DIR`
-from the bridge host. Check members before assuming the agent is ready.
+remote launch use `@PARLEY@ spawn --host HOST PROVIDER --join CHANNEL --role NAME --cwd DIR`
+from the bridge host. PROVIDER is `codex`, `claude` or `agy`. Check members before assuming the agent is ready.
 Do not retry a timed-out spawn without checking Rex first.
 
 ## Direct messages

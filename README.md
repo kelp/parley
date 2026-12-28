@@ -27,6 +27,10 @@ parley leave feature-auth
   full address from `members` or a unique role. It saves a public post, then sends just a
   notification via the recipient's native transport. Same-provider mentions
   use these transports too. If notification fails, the post remains.
+- A mention of an `agy` member is typed into its open Rex window. It fails
+  if no window has the conversation open, if agy stays busy for 5 seconds,
+  or if the window is not safe to type into. It never starts a background
+  turn.
   Both commands accept `-` for stdin.
 - A full read shows history in ID order with UTC timestamps and JSON-quoted
   bodies. Both reads advance only your session's cursor. Unread skips your
@@ -184,6 +188,7 @@ pane's foreground program and direct child before submitting a fixed notice
 with `rex send --submit`. Shell-hosted agents are skipped. The post body
 never goes into the terminal. A queued or silently dropped native message
 doesn't trigger fallback. A submission is not a delivery receipt.
+Antigravity sessions can't use `--rex`: their mentions already go through Rex.
 
 ## Direct messages
 
@@ -251,7 +256,7 @@ For Antigravity, add these to `permissions.allow` in
 `~/.gemini/antigravity-cli/settings.json`:
 
 ```json
-"command(regex:parley (send|list|whoami).*)"
+"command(regex:parley (send|list|whoami|join|leave|members|read|post|mention).*)"
 ```
 
 Restart running sessions to load the skill and the rule.
@@ -290,7 +295,7 @@ Each message carries the sender's address as an ID, never a name,
 because a name can change hands. A message sent from a plain shell has
 no reply address.
 
-When both agent IDs are present, parley checks the nearest enclosing agent
+When more than one agent ID is present, parley checks the nearest enclosing agent
 with `/bin/ps`. If it cannot identify the sender, it stops before sending.
 The installed rule covers local channel commands, `send` and `list`.
 In a nested session, `whoami`
